@@ -1,0 +1,10 @@
+id = "soulshale-veinminer"
+name = "SoulshaleVeinminer"
+version = "0.1.0"
+api = "1.0"
+library = "soulshale_veinminer"
+threading = "concurrent"
+uses = ["files"]
+description = "Veinminer for Soulshale: break a whole vein of ores, logs and more at once, with groups, presets, an enchantment-like marker and a mining preview."
+authors = ["MobilGame06"]
+website = "https://github.com/MobilGame06/soulshale-veinminer"

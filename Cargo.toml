@@ -1,0 +1,21 @@
+[package]
+name = "soulshale-veinminer"
+version = "0.1.0"
+license = "Apache-2.0"
+edition = "2024"
+rust-version = "1.99"
+repository = "https://github.com/MobilGame06/soulshale-veinminer"
+description = "Veinminer for Soulshale: break a whole vein of ores, logs and more at once, with groups, presets, an enchantment-like marker and a mining preview."
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+soulshale-plugin = { git = "https://github.com/hthoene/soulshale", tag = "v0.1.0-beta.35+mc26.4.1" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+
+[profile.release]
+panic = "unwind"
