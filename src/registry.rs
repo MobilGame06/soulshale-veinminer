@@ -24,6 +24,37 @@ pub trait Registry {
     fn item_tags(&self) -> Vec<String>;
 }
 
+/// Normalises an id or tag name: trims, lower-cases and adds the `minecraft:` namespace when
+/// none is given (`" Stone "` becomes `minecraft:stone`). An empty input stays empty.
+#[must_use]
+pub fn normalize_id(raw: &str) -> String {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s.contains(':') {
+        s
+    } else {
+        format!("minecraft:{s}")
+    }
+}
+
+/// Normalises a block or tool spec: `#tag` keeps its `#` (and the tag name is normalised like an
+/// id), plain ids are normalised by [`normalize_id`]. Whitespace after `#` is tolerated. Returns
+/// an empty string for blank specs and for a lone `#`.
+#[must_use]
+pub fn normalize_spec(raw: &str) -> String {
+    let s = raw.trim();
+    match s.strip_prefix('#') {
+        Some(tag) => {
+            let tag = normalize_id(tag);
+            if tag.is_empty() {
+                tag
+            } else {
+                format!("#{tag}")
+            }
+        }
+        None => normalize_id(s),
+    }
+}
+
 /// An in-memory registry for tests.
 #[derive(Clone, Debug, Default)]
 pub struct FakeRegistry {
@@ -78,6 +109,44 @@ impl FakeRegistry {
     }
 }
 
+impl FakeRegistry {
+    /// Adds a block id (builder style).
+    #[must_use]
+    pub fn with_block(mut self, id: &str) -> Self {
+        self.blocks.insert(id.to_owned());
+        self
+    }
+
+    /// Adds an item id (builder style).
+    #[must_use]
+    pub fn with_item(mut self, id: &str) -> Self {
+        self.items.insert(id.to_owned());
+        self
+    }
+
+    /// Adds `members` to the block tag `tag` (no `#`), also registering them as blocks.
+    #[must_use]
+    pub fn with_block_tag(mut self, tag: &str, members: &[&str]) -> Self {
+        let set = self.block_tag_map.entry(tag.to_owned()).or_default();
+        for m in members {
+            set.insert((*m).to_owned());
+            self.blocks.insert((*m).to_owned());
+        }
+        self
+    }
+
+    /// Adds `members` to the item tag `tag` (no `#`), also registering them as items.
+    #[must_use]
+    pub fn with_item_tag(mut self, tag: &str, members: &[&str]) -> Self {
+        let set = self.item_tag_map.entry(tag.to_owned()).or_default();
+        for m in members {
+            set.insert((*m).to_owned());
+            self.items.insert((*m).to_owned());
+        }
+        self
+    }
+}
+
 impl Registry for FakeRegistry {
     fn is_block(&self, id: &str) -> bool {
         self.blocks.contains(id)
@@ -110,6 +179,49 @@ impl Registry for FakeRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_ids_and_specs() {
+        assert_eq!(normalize_id("stone"), "minecraft:stone");
+        assert_eq!(normalize_id("  Minecraft:Stone "), "minecraft:stone");
+        assert_eq!(normalize_id("mod:Ore"), "mod:ore");
+        assert_eq!(normalize_id("   "), "");
+        assert_eq!(normalize_spec("#logs"), "#minecraft:logs");
+        assert_eq!(normalize_spec(" # Minecraft:Logs "), "#minecraft:logs");
+        assert_eq!(normalize_spec("#"), "");
+        assert_eq!(normalize_spec("# "), "");
+        assert_eq!(normalize_spec(""), "");
+        assert_eq!(normalize_spec("Coal_Ore"), "minecraft:coal_ore");
+        // idempotent
+        for s in ["#logs", "stone", "a:b", " X ", "#a:B"] {
+            let n = normalize_spec(s);
+            assert_eq!(normalize_spec(&n), n);
+        }
+    }
+
+    #[test]
+    fn builders_register_members() {
+        let r = FakeRegistry::default()
+            .with_block("minecraft:dirt")
+            .with_item("minecraft:iron_hoe")
+            .with_block_tag(
+                "minecraft:soil",
+                &["minecraft:dirt", "minecraft:grass_block"],
+            )
+            .with_item_tag(
+                "minecraft:hoes",
+                &["minecraft:iron_hoe", "minecraft:stone_hoe"],
+            );
+        assert!(r.is_block("minecraft:grass_block"));
+        assert!(r.block_in_tag("minecraft:soil", "minecraft:dirt"));
+        assert!(r.is_item("minecraft:stone_hoe"));
+        assert!(r.item_in_tag("minecraft:hoes", "minecraft:stone_hoe"));
+        assert!(!r.item_in_tag("minecraft:hoes", "minecraft:dirt"));
+        assert_eq!(r.block_tags(), vec!["minecraft:soil".to_owned()]);
+        assert_eq!(r.item_tags(), vec!["minecraft:hoes".to_owned()]);
+        assert_eq!(r.block_ids().len(), 2);
+        assert_eq!(r.item_ids().len(), 2);
+    }
 
     #[test]
     fn sample_answers_tags() {
