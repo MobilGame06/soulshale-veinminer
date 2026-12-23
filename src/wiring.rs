@@ -34,6 +34,7 @@ use soulshale_plugin::abi::block_state;
 use soulshale_plugin::abi::worlds::{ray_hit, raytrace_flag};
 use soulshale_plugin::prelude::*;
 use soulshale_plugin::scheduler::{self, TaskId};
+use soulshale_plugin::services::{self, ServicePriority};
 use soulshale_plugin::{BlockAction, Concurrent, Key, abi, event, item_type, server};
 
 use crate::commands::{DEBUG_MAX_REACH, refuse_reason, shorten, within_reach};
@@ -169,6 +170,10 @@ impl Effects for SdkEffects {
 
     fn warn(&self, message: &str) {
         soulshale_plugin::warn!("{message}");
+    }
+
+    fn sync_placeholders(&self, vm: &Veinminer) {
+        register_placeholders(vm);
     }
 
     fn debug(&self, vm: &Veinminer, req: DebugReq, sender: Option<Uuid>) -> Result<(), String> {
@@ -523,6 +528,7 @@ fn evaluate(
     let sdk_world = SdkWorld::with_names(ctx, world, side.names.clone());
     let block = crate::vein::World::block_at(&sdk_world, source).ok_or(NoPlan::NoRule)?;
     let tool = host.held_tool(player);
+    side.stats.set_tool_level(player, tool.marker_level);
     let tool_id = match tool.id.as_str() {
         "" | "minecraft:air" => String::new(),
         id => id.to_owned(),
@@ -626,11 +632,14 @@ struct Run {
     engine: Engine,
     /// Present until the first step has started the engine job.
     start: Option<Plan>,
+    /// Blocks the engine broke for this job so far (for the placeholders).
+    broken: u32,
 }
 
 fn finish(run: &Run, ctx: &Ctx<'_>) {
     debug_finish(run, ctx);
     let id = run.uuid.to_u128();
+    run.vm.side.stats.finish_vein(id, run.broken);
     run.vm.side.drop_job(id);
 }
 
@@ -703,6 +712,8 @@ fn step(mut run: Run, ctx: &Ctx<'_>) {
     }
     run.engine.config.global_blocks_per_tick = u32::try_from(left).unwrap_or(u32::MAX);
     let report = run.engine.tick(&host);
+    run.broken = run.broken.saturating_add(report.broken);
+    side.stats.add_blocks(id, report.broken);
     let attempts = report.broken + report.refused + report.unloaded;
     side.budget.spend(now, attempts as usize);
     if let Some(w) = lock(&side.debug_watch).get_mut(&id) {
@@ -755,6 +766,7 @@ fn queue(vm: &Veinminer, uuid: Uuid, world: WorldHandle, plan: Plan) {
         uuid,
         engine,
         start: Some(plan),
+        broken: 0,
     });
 }
 
@@ -1330,6 +1342,7 @@ pub fn enable(vm: &Veinminer) -> Result<()> {
             });
         }
     }
+    register_placeholders_with_retry(vm, PLACEHOLDER_RETRIES);
     let cfg = vm.config_snapshot();
     soulshale_plugin::info!(
         "{} group(s), {} global block rule(s), {}",
@@ -1341,6 +1354,135 @@ pub fn enable(vm: &Veinminer) -> Result<()> {
         soulshale_plugin::warn!("{w}");
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Placeholders (`%veinminer_<params>%`)
+// ---------------------------------------------------------------------------------------------
+
+/// Slow retries when the host refuses the first registration.
+const PLACEHOLDER_RETRIES: u32 = 10;
+/// Ticks between those retries (one minute).
+const PLACEHOLDER_RETRY_TICKS: u64 = 1200;
+
+/// What the placeholders read for one call: short read locks and atomics only, no SDK call apart
+/// from the permission and the tick, never the host placeholder service.
+struct LiveSource {
+    vm: Veinminer,
+    player: Option<Uuid>,
+}
+
+impl LiveSource {
+    fn id(&self) -> PlayerId {
+        self.player.map_or(0, Uuid::to_u128)
+    }
+
+    fn config<R>(&self, f: impl FnOnce(&crate::model::Config) -> R) -> R {
+        f(&self
+            .vm
+            .config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+}
+
+impl crate::placeholders::Source for LiveSource {
+    fn enabled(&self) -> bool {
+        self.config(|c| c.enabled)
+    }
+    fn groups(&self) -> usize {
+        self.config(|c| c.groups.len())
+    }
+    fn blocks(&self) -> usize {
+        self.config(|c| c.blocks.len())
+    }
+    fn version(&self) -> String {
+        env!("CARGO_PKG_VERSION").to_owned()
+    }
+    fn setting(&self, key: &str) -> Option<String> {
+        self.config(|c| crate::model::get_setting_text(&c.settings, key))
+    }
+    fn has_player(&self) -> bool {
+        self.player.is_some()
+    }
+    fn player_enabled(&self) -> bool {
+        self.vm.side.player_enabled(self.id())
+    }
+    fn player_preview(&self) -> bool {
+        lock(&self.vm.preview).is_enabled(self.id())
+    }
+    fn can_use(&self) -> bool {
+        let Some(player) = self.player else {
+            return false;
+        };
+        !self.config(|c| c.settings.permission_restricted)
+            || Player::new(player)
+                .has_permission("soulshale-veinminer.use")
+                .unwrap_or(false)
+    }
+    fn cooldown_ticks(&self) -> u64 {
+        let now = server::stats().map_or(0, |s| s.tick);
+        self.vm.side.cooldowns.left(self.id(), now)
+    }
+    fn running(&self) -> bool {
+        lock(&self.vm.side.active).contains(&self.id())
+    }
+    fn tool_level(&self) -> u32 {
+        self.vm.side.stats.get(self.id()).tool_level
+    }
+    fn stats(&self) -> crate::placeholders::PlayerStats {
+        self.vm.side.stats.get(self.id())
+    }
+}
+
+/// Registers the `veinminer` namespace with the host (replacing an earlier registration of this
+/// plugin, so it is also the re-registration after `reload`). The host keeps the registration
+/// itself, so it does not matter whether a placeholder plugin loads before or after this one.
+/// Returns whether it is registered.
+pub fn register_placeholders(vm: &Veinminer) -> bool {
+    let for_host = vm.clone();
+    let result = services::register_placeholders(
+        crate::placeholders::NAMESPACE,
+        ServicePriority::Normal,
+        move |player, params| {
+            // Never panics, never calls back into the host placeholder service.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let source = LiveSource {
+                    vm: for_host.clone(),
+                    player,
+                };
+                crate::placeholders::resolve(params, &source)
+            }))
+            .unwrap_or(None)
+        },
+    );
+    let ok = result.is_ok();
+    if let Err(error) = result {
+        soulshale_plugin::debug!("placeholders are not registered: {error}");
+    }
+    vm.side
+        .placeholders_on
+        .store(ok, std::sync::atomic::Ordering::Relaxed);
+    ok
+}
+
+/// Tries to register now; when the host refuses, tries again on a slow timer a bounded number of
+/// times (`/veinminer reload` tries too).
+fn register_placeholders_with_retry(vm: &Veinminer, left: u32) {
+    if register_placeholders(vm) || left == 0 {
+        return;
+    }
+    let for_task = vm.clone();
+    let _ = scheduler::run_on(Owner::Global, PLACEHOLDER_RETRY_TICKS, move |_| {
+        if !for_task
+            .side
+            .stopped
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            register_placeholders_with_retry(&for_task, left - 1);
+        }
+        Ok(())
+    });
 }
 
 /// The housekeeping pass: finished cooldowns, old search results, and jobs whose task vanished
@@ -1383,6 +1525,10 @@ pub fn disable(vm: &Veinminer, ctx: &Ctx<'_>) {
         }
     }
     vm.side.request_cancel_all(true);
+    let _ = services::unregister_placeholders(crate::placeholders::NAMESPACE);
+    vm.side
+        .placeholders_on
+        .store(false, std::sync::atomic::Ordering::Relaxed);
     let tasks: Vec<TaskId> = lock(&vm.side.preview_tasks)
         .drain()
         .map(|(_, t)| t)

@@ -242,6 +242,14 @@ messages! {
         "<gray>Running jobs:</gray> <white>{}</white> <gray>| Language:</gray> <white>{}</white> <gray>| Preview:</gray> <white>{}</white>",
         "<gray>Laufende Aufträge:</gray> <white>{}</white> <gray>| Sprache:</gray> <white>{}</white> <gray>| Vorschau:</gray> <white>{}</white>"
     ),
+    InfoPlaceholdersOn => (
+        "<gray>Placeholders:</gray> <white>registered ({})</white>",
+        "<gray>Platzhalter:</gray> <white>registriert ({})</white>"
+    ),
+    InfoPlaceholdersOff => (
+        "<gray>Placeholders:</gray> <white>not available</white>",
+        "<gray>Platzhalter:</gray> <white>nicht verfügbar</white>"
+    ),
     ReloadDone => (
         "<green>Reloaded: {} group(s), {} block(s).</green>",
         "<green>Neu geladen: {} Gruppe(n), {} Block/Blöcke.</green>"

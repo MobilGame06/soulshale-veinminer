@@ -1,7 +1,7 @@
 //! Soulshale Veinminer: break a whole vein at once.
 //!
 //! Pure logic (unit tested, no server): [`model`], [`registry`], [`rules`], [`vein`], [`engine`],
-//! [`presets`], [`preview`], [`enchant`], [`store`], [`lang`], [`decide`]. Server wiring:
+//! [`presets`], [`preview`], [`enchant`], [`store`], [`lang`], [`decide`], [`placeholders`]. Server wiring:
 //! [`host`], [`plugin`], [`wiring`], [`commands`], [`control`].
 
 #![forbid(unsafe_code)]
@@ -14,6 +14,7 @@ pub mod engine;
 pub mod host;
 pub mod lang;
 pub mod model;
+pub mod placeholders;
 pub mod plugin;
 pub mod presets;
 pub mod preview;

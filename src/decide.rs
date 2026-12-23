@@ -528,6 +528,14 @@ impl Cooldowns {
         lock(&self.until).get(&player).is_none_or(|u| *u <= now)
     }
 
+    /// Ticks until the cooldown of `player` ends (0 = ready).
+    #[must_use]
+    pub fn left(&self, player: PlayerId, now: u64) -> u64 {
+        lock(&self.until)
+            .get(&player)
+            .map_or(0, |u| u.saturating_sub(now))
+    }
+
     pub fn set(&self, player: PlayerId, now: u64, ticks: u32) {
         let mut map = lock(&self.until);
         if ticks == 0 {

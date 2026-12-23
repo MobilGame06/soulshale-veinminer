@@ -203,8 +203,9 @@ found.", "<x> is not a number between 1 and 255."
 
 ## Info and reload
 
-`/veinminer info` (permission `info`): three lines: title with version; `Status: on|off | Groups:
-<n> | Blocks: <n>`; `Running jobs: <n> | Language: <code> | Preview: on|off`.
+`/veinminer info` (permission `info`): four lines: title with version; `Status: on|off | Groups:
+<n> | Blocks: <n>`; `Running jobs: <n> | Language: <code> | Preview: on|off`; `Placeholders:
+registered (<n>)` or `Placeholders: not available` (see [PLACEHOLDERS.md](PLACEHOLDERS.md)).
 
 `/veinminer reload` (permission `reload`): re-reads `config.toml`, `settings.json` and
 `default_groups.json`, validates them and swaps them in, and stops all running veins (merged drops

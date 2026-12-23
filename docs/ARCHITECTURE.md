@@ -9,6 +9,7 @@ Pure logic is separated from the host so it can be unit tested without a server.
 | `rules` | `Rules::resolve`: which group(s) match, tool union, effective settings, the chain `Matcher` | no |
 | `vein` | `World` trait, `Pos`, `find_vein` read-only best-first search (nearest first, capped, never into unloaded chunks) | no |
 | `decide` | Pure decisions: `pre_check`, `should_veinmine`, `tool_is_correct`, cooldown mirror, global `Budget`, speed modifier maths | no |
+| `placeholders` | Name to value mapping over a `Source`, param rules, seconds, bounded session counters | no |
 | `engine` | `Host` trait, `Engine`: guards, job queue, per-tick budget, mspt brake, durability and hunger, drop merge | no |
 | `store` | atomic load/save of `settings.json`, `default_groups.json` and `players.json`, corruption quarantine, strict loading for reload | files only |
 | `enchant`, `preview`, `presets`, `lang` | marker item data, preview planning and drawing, preset groups, en/de messages | enchant and preview drawing: yes |

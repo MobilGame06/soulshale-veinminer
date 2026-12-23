@@ -86,6 +86,7 @@ struct State {
     reload_errors: Vec<String>,
     reload_warnings: Vec<String>,
     applied: BTreeSet<String>,
+    placeholders: Option<usize>,
 }
 
 struct Fake {
@@ -164,6 +165,7 @@ impl Control for Fake {
             running_jobs: 4,
             language: "en".into(),
             preview_enabled: true,
+            placeholders: s.placeholders,
         })
     }
     fn toggle_enabled(&self) -> bool {
@@ -1510,14 +1512,27 @@ fn toggle_flips_and_reports_the_state() {
 }
 
 #[test]
-fn info_prints_three_lines() {
+fn info_prints_four_lines() {
     let f = Fake::new();
     f.add_group("g", &[], &[]);
+    f.with(|s| s.placeholders = Some(31));
     let r = run(&f, Action::Info, a());
-    assert_eq!(r.lines.len(), 3);
+    assert_eq!(r.lines.len(), 4);
+    assert!(r.lines[3].contains("registered (31)"));
     assert!(r.lines[0].contains("1.2.3"));
     assert!(r.lines[1].contains(">1<"));
     assert!(r.lines[2].contains(">4<"));
+}
+
+#[test]
+fn info_says_when_placeholders_are_not_available() {
+    let f = Fake::new();
+    let r = run(&f, Action::Info, a());
+    assert_eq!(r.lines.len(), 4);
+    assert!(r.lines[3].contains("not available"));
+    let g = Fake::german();
+    let r = run(&g, Action::Info, a());
+    assert!(r.lines[3].contains("nicht verf"));
 }
 
 #[test]
@@ -2208,6 +2223,8 @@ fn lang_slot_counts_match_the_arguments_each_handler_passes() {
         (Msg::PageFooter, 3),
         (Msg::InfoState, 3),
         (Msg::InfoRuntime, 3),
+        (Msg::InfoPlaceholdersOn, 1),
+        (Msg::InfoPlaceholdersOff, 0),
         (Msg::GroupLine, 4),
         (Msg::PresetLine, 3),
         (Msg::HelpLine, 2),

@@ -6,6 +6,10 @@ Initial release (version `0.1.0`).
 
 ### Added
 
+- Placeholders for the `veinminer` namespace, registered with the host (works with or without
+  `soulshale-placeholders`): server state, the 15 settings, the player's switches, cooldown, running
+  job, tool marker level and session counters. `/veinminer info` shows the registration. See
+  `docs/PLACEHOLDERS.md`.
 - Vein mining for Soulshale: breaking a block that a rule matches also breaks the connected vein,
   nearest blocks first, spread over several ticks.
 - Global block list (`/veinminer blocks`) for blocks that veinmine with every tool.

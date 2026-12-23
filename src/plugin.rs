@@ -60,6 +60,8 @@ pub trait Effects: Send + Sync + 'static {
     /// The host's reason.
     fn refresh_config_file(&self) -> Result<(), String>;
     fn warn(&self, message: &str);
+    /// Registers the placeholders again (after `reload`); a no-op without a server.
+    fn sync_placeholders(&self, _vm: &Veinminer) {}
     /// Runs a diagnostics request on the right owner and reports to `sender` later.
     ///
     /// # Errors
@@ -194,6 +196,10 @@ pub struct Side {
     pub sneak: SneakCache,
     pub names: BlockNames,
     pub stopped: AtomicBool,
+    /// Session counters for the placeholders (bounded, dropped on quit).
+    pub stats: crate::placeholders::Stats,
+    /// The `veinminer` placeholder namespace is registered with the host.
+    pub placeholders_on: AtomicBool,
     /// The repeating preview task of every sneaking player.
     pub preview_tasks: Mutex<HashMap<PlayerId, TaskId>>,
     /// Players that currently carry the mining speed modifier.
@@ -233,6 +239,8 @@ impl Side {
             sneak: SneakCache::default(),
             names: BlockNames::default(),
             stopped: AtomicBool::new(false),
+            stats: crate::placeholders::Stats::default(),
+            placeholders_on: AtomicBool::new(false),
             preview_tasks: Mutex::new(HashMap::new()),
             slowed: Mutex::new(HashSet::new()),
             debug_watch: Mutex::new(HashMap::new()),
@@ -275,6 +283,7 @@ impl Side {
         lock(&self.slowed).remove(&player);
         lock(&self.debug_watch).remove(&player);
         self.cooldowns.forget(player);
+        self.stats.forget(player);
         self.sneak.forget(player);
         self.damage_cache.forget(player);
         self.preview_cache.forget(player);
@@ -791,6 +800,7 @@ impl Control for Veinminer {
         let report = self.reload_from(&dir)?;
         // Jobs were started under the old rules.
         self.cancel_all(true);
+        self.side.effects.sync_placeholders(self);
         Ok(report)
     }
 
@@ -811,6 +821,11 @@ impl Control for Veinminer {
             running_jobs: self.side.running_jobs(),
             language,
             preview_enabled,
+            placeholders: self
+                .side
+                .placeholders_on
+                .load(Ordering::Relaxed)
+                .then(crate::placeholders::count),
         }
     }
 
@@ -1535,6 +1550,24 @@ mod tests {
         assert_eq!((i.blocks, i.groups, i.running_jobs), (1, 1, 2));
         assert!(i.enabled && i.preview_enabled);
         assert_eq!(i.version, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn info_reports_the_placeholder_registration() {
+        let vm = plain();
+        assert_eq!(vm.info().placeholders, None);
+        vm.side.placeholders_on.store(true, Ordering::Relaxed);
+        assert_eq!(vm.info().placeholders, Some(crate::placeholders::count()));
+    }
+
+    #[test]
+    fn quit_drops_the_placeholder_counters() {
+        let vm = plain();
+        vm.side.stats.add_blocks(5, 3);
+        vm.side.stats.set_tool_level(5, 2);
+        assert_eq!(vm.side.stats.len(), 1);
+        vm.side.forget_player(5);
+        assert!(vm.side.stats.is_empty());
     }
 
     #[test]

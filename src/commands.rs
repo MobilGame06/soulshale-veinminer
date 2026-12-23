@@ -1239,6 +1239,10 @@ fn run_info<T: Control>(t: &T, o: &mut Out) -> i32 {
             &preview,
         ],
     );
+    match i.placeholders {
+        Some(n) => o.say(Msg::InfoPlaceholdersOn, &[&n.to_string()]),
+        None => o.say(Msg::InfoPlaceholdersOff, &[]),
+    }
     1
 }
 

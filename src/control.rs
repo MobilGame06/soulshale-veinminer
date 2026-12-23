@@ -26,6 +26,8 @@ pub struct Info {
     pub running_jobs: usize,
     pub language: String,
     pub preview_enabled: bool,
+    /// Placeholders registered with the host: how many, `None` when not registered.
+    pub placeholders: Option<usize>,
 }
 
 /// Which layer `/veinminer settings` edits.

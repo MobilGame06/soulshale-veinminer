@@ -6,7 +6,9 @@ server side of the Veinminer mod (Modrinth, 2.x): groups, tool rules, 15 setting
 overrides, presets, an enchantment-like marker, a sneak mode with a mining preview, and a
 budgeted engine that spreads big veins over several ticks.
 
-It needs no other plugin. `soulshale-perms` is optional and only used for permission examples.
+It needs no other plugin. `soulshale-perms` is optional and only used for permission examples. It
+registers `%veinminer_...%` placeholders with the host (see [docs/PLACEHOLDERS.md](docs/PLACEHOLDERS.md)),
+which works with or without `soulshale-placeholders`.
 
 Version `0.1.0` (see the [changelog](CHANGELOG.md)), built against the Soulshale plugin SDK
 `0.1.0-beta.35` for Minecraft `26.4.1`, plugin API `1.0`. Live tests ran on Soulshale
@@ -51,6 +53,7 @@ missing or wrong.
 | [docs/GROUPS.md](docs/GROUPS.md) | Groups, `#tags`, tool rules, union rules, oldest-group rule, `separateGroupMining` with worked examples |
 | [docs/COMMANDS.md](docs/COMMANDS.md) | Every `/veinminer` command with permission, arguments, examples and replies |
 | [docs/CONFIG.md](docs/CONFIG.md) | `config.toml`, `settings.json`, `default_groups.json`, validation and clamping |
+| [docs/PLACEHOLDERS.md](docs/PLACEHOLDERS.md) | The `%veinminer_...%` placeholders, examples, requirements |
 | [docs/PERMISSIONS.md](docs/PERMISSIONS.md) | Every permission node, defaults, `soulshale-perms` examples |
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Budgets, delay, hard caps, the mspt brake, the lag warning |
 | [docs/RECIPES.md](docs/RECIPES.md) | Complete setups: logs only, ore-only pickaxes, hunger cost, enchant-gated, ... |
