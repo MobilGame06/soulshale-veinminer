@@ -133,6 +133,215 @@ pub fn load(dir: &Path) -> Loaded {
     loaded
 }
 
+/// Loads both files like [`load`] but never changes anything on disk and never falls back to
+/// defaults for a broken file: for `/veinminer reload`, where a typo must keep the running
+/// config. A missing file still means defaults.
+///
+/// # Errors
+/// One text per unusable file.
+pub fn load_strict(dir: &Path) -> Result<Loaded, Vec<String>> {
+    let mut loaded = Loaded::default();
+    let mut errors = Vec::new();
+    match read_bounded(&path_of(dir, SETTINGS_FILE)) {
+        Read_::Missing => {}
+        Read_::Text(text) => match Config::parse_settings_json(&text) {
+            Ok((config, warnings)) => {
+                loaded.config = config;
+                loaded.notes.extend(
+                    warnings
+                        .into_iter()
+                        .map(|w| format!("{SETTINGS_FILE}: {w}")),
+                );
+            }
+            Err(e) => errors.push(format!("{SETTINGS_FILE}: {}", clip(&e))),
+        },
+        Read_::Broken(why) | Read_::Unreadable(why) => {
+            errors.push(format!("{SETTINGS_FILE}: {}", clip(&why)));
+        }
+    }
+    match read_bounded(&path_of(dir, GROUPS_FILE)) {
+        Read_::Missing => {}
+        Read_::Text(text) => match Config::parse_groups_json(&text) {
+            Ok((groups, warnings)) => {
+                loaded.config.groups = groups;
+                loaded
+                    .notes
+                    .extend(warnings.into_iter().map(|w| format!("{GROUPS_FILE}: {w}")));
+            }
+            Err(e) => errors.push(format!("{GROUPS_FILE}: {}", clip(&e))),
+        },
+        Read_::Broken(why) | Read_::Unreadable(why) => {
+            errors.push(format!("{GROUPS_FILE}: {}", clip(&why)));
+        }
+    }
+    if errors.is_empty() {
+        Ok(loaded)
+    } else {
+        Err(errors)
+    }
+}
+
+/// The file of the per-player toggles.
+pub const PLAYERS_FILE: &str = "players.json";
+/// Most players `players.json` holds (only players that differ from the defaults are stored).
+pub const MAX_PLAYER_ENTRIES: usize = 5000;
+
+/// What one player switched off. Only the non-default values are stored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Toggles {
+    /// `/veinminer player off`.
+    pub veinmining_off: bool,
+    /// `/veinminer preview off`.
+    pub preview_off: bool,
+}
+
+impl Toggles {
+    /// Both switches are at their defaults (nothing to store).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        !self.veinmining_off && !self.preview_off
+    }
+}
+
+/// `players.json`: `{"version":1,"players":{"<uuid>":{"enabled":false,"preview":false}}}`.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct PlayersFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    players: std::collections::BTreeMap<String, PlayerEntry>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct PlayerEntry {
+    #[serde(default = "yes")]
+    enabled: bool,
+    #[serde(default = "yes")]
+    preview: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A player id as the dashed UUID text (`8-4-4-4-12` lower-case hex).
+#[must_use]
+pub fn uuid_text(id: u128) -> String {
+    let h = format!("{id:032x}");
+    format!(
+        "{}-{}-{}-{}-{}",
+        h.get(0..8).unwrap_or_default(),
+        h.get(8..12).unwrap_or_default(),
+        h.get(12..16).unwrap_or_default(),
+        h.get(16..20).unwrap_or_default(),
+        h.get(20..32).unwrap_or_default()
+    )
+}
+
+/// Parses a UUID text (dashes optional, any letter case) into a player id.
+#[must_use]
+pub fn parse_uuid(text: &str) -> Option<u128> {
+    let hex: String = text.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u128::from_str_radix(&hex, 16).ok()
+}
+
+/// Loads `players.json`: a missing file is empty, an unusable file is moved aside (like the
+/// other files) and the toggles start empty. Entries with defaults, bad ids and everything beyond
+/// [`MAX_PLAYER_ENTRIES`] are dropped. Never fails.
+#[must_use]
+pub fn load_players(dir: &Path) -> (std::collections::HashMap<u128, Toggles>, Vec<String>) {
+    let mut out = std::collections::HashMap::new();
+    let mut notes = Vec::new();
+    let path = path_of(dir, PLAYERS_FILE);
+    let text = match read_bounded(&path) {
+        Read_::Missing => return (out, notes),
+        Read_::Text(t) => t,
+        Read_::Broken(why) => {
+            notes.push(quarantine(dir, PLAYERS_FILE, &why));
+            return (out, notes);
+        }
+        Read_::Unreadable(e) => {
+            notes.push(format!(
+                "{PLAYERS_FILE} could not be read ({}); toggles start empty",
+                clip(&e)
+            ));
+            return (out, notes);
+        }
+    };
+    let file: PlayersFile = match serde_json::from_str(&text) {
+        Ok(f) => f,
+        Err(e) => {
+            notes.push(quarantine(dir, PLAYERS_FILE, &e.to_string()));
+            return (out, notes);
+        }
+    };
+    let mut skipped = 0usize;
+    for (key, entry) in file.players {
+        let Some(id) = parse_uuid(&key) else {
+            skipped += 1;
+            continue;
+        };
+        let toggles = Toggles {
+            veinmining_off: !entry.enabled,
+            preview_off: !entry.preview,
+        };
+        if toggles.is_default() {
+            continue;
+        }
+        if out.len() >= MAX_PLAYER_ENTRIES {
+            skipped += 1;
+            continue;
+        }
+        out.insert(id, toggles);
+    }
+    if skipped > 0 {
+        notes.push(format!(
+            "{PLAYERS_FILE}: ignored {skipped} entr{} (bad id or more than {MAX_PLAYER_ENTRIES})",
+            if skipped == 1 { "y" } else { "ies" }
+        ));
+    }
+    (out, notes)
+}
+
+/// Writes `players.json` atomically (only the non-default toggles, at most
+/// [`MAX_PLAYER_ENTRIES`], sorted by id so the file is stable).
+///
+/// # Errors
+/// The I/O error text.
+pub fn save_players(
+    dir: &Path,
+    toggles: &std::collections::HashMap<u128, Toggles>,
+) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create the data directory: {e}"))?;
+    let mut ids: Vec<u128> = toggles
+        .iter()
+        .filter(|(_, t)| !t.is_default())
+        .map(|(id, _)| *id)
+        .collect();
+    ids.sort_unstable();
+    ids.truncate(MAX_PLAYER_ENTRIES);
+    let mut file = PlayersFile {
+        version: 1,
+        players: std::collections::BTreeMap::new(),
+    };
+    for id in ids {
+        if let Some(t) = toggles.get(&id) {
+            file.players.insert(
+                uuid_text(id),
+                PlayerEntry {
+                    enabled: !t.veinmining_off,
+                    preview: !t.preview_off,
+                },
+            );
+        }
+    }
+    let text = serde_json::to_string_pretty(&file).map_err(|e| format!("{PLAYERS_FILE}: {e}"))?;
+    write_atomic(dir, PLAYERS_FILE, &text)
+}
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Writes `content` to `dir/file` via a temp file in the same directory and a rename.

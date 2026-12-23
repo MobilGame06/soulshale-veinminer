@@ -22,6 +22,11 @@ pub trait Registry {
     fn block_tags(&self) -> Vec<String>;
     /// All item tag names (no `#`).
     fn item_tags(&self) -> Vec<String>;
+    /// Whether the block drops only with the correct tool (`requiresCorrectToolForDrops`, of its
+    /// default state). Unknown blocks: false.
+    fn block_requires_tool(&self, _block: &str) -> bool {
+        false
+    }
 }
 
 /// Normalises an id or tag name: trims, lower-cases and adds the `minecraft:` namespace when
@@ -62,6 +67,8 @@ pub struct FakeRegistry {
     pub items: BTreeSet<String>,
     pub block_tag_map: BTreeMap<String, BTreeSet<String>>,
     pub item_tag_map: BTreeMap<String, BTreeSet<String>>,
+    /// Blocks that drop only with the correct tool.
+    pub requires_tool: BTreeSet<String>,
 }
 
 impl FakeRegistry {
@@ -110,6 +117,16 @@ impl FakeRegistry {
 }
 
 impl FakeRegistry {
+    /// Marks blocks as "drops only with the correct tool" (also registering them as blocks).
+    #[must_use]
+    pub fn with_requires_tool(mut self, blocks: &[&str]) -> Self {
+        for b in blocks {
+            self.blocks.insert((*b).to_owned());
+            self.requires_tool.insert((*b).to_owned());
+        }
+        self
+    }
+
     /// Adds a block id (builder style).
     #[must_use]
     pub fn with_block(mut self, id: &str) -> Self {
@@ -173,6 +190,9 @@ impl Registry for FakeRegistry {
     }
     fn item_tags(&self) -> Vec<String> {
         self.item_tag_map.keys().cloned().collect()
+    }
+    fn block_requires_tool(&self, block: &str) -> bool {
+        self.requires_tool.contains(block)
     }
 }
 

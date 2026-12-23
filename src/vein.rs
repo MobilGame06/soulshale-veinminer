@@ -1,7 +1,7 @@
 //! Read-only vein search.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// A block position.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -33,15 +33,26 @@ pub const MAX_RADIUS: u32 = 5;
 /// Ordering key: squared distance to the source, then `y`, `x`, `z`.
 type Key = (i64, i32, i32, i32);
 
+/// Most block lookups one search may make (a lookup is one `block_at` call). A lattice of accepted
+/// blocks with a large radius would otherwise cost millions of lookups on the world thread.
+pub const DEFAULT_LOOKUP_BUDGET: usize = 20_000;
+
 /// The outcome of [`find_vein_report`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VeinResult {
     /// The positions, nearest first.
     pub positions: Vec<Pos>,
-    /// The search stopped because the (effective) chain cap was reached; more blocks may exist.
+    /// The block id found at each position (same order and length as `positions`).
+    pub ids: Vec<String>,
+    /// The search stopped because the (effective) chain cap or the lookup budget was reached;
+    /// more blocks may exist.
     pub capped: bool,
     /// The requested `max_chain` exceeded [`HARD_MAX_CHAIN`] and was lowered to it.
     pub hard_capped: bool,
+    /// The lookup budget ran out (`capped` is set as well).
+    pub budget_hit: bool,
+    /// Block lookups made.
+    pub lookups: usize,
 }
 
 /// Finds the vein around `source`: a search over blocks accepted by `accept` that are connected
@@ -52,7 +63,8 @@ pub struct VeinResult {
 ///
 /// The order is a best-first expansion: the closest not-yet-taken accepted block that is linked
 /// to the vein so far is always next, so every block's position in the list is at least as near
-/// as any block still waiting that is already linked. Every position is looked up at most once.
+/// as any block still waiting that is already linked. Every position is looked up at most once,
+/// and at most [`DEFAULT_LOOKUP_BUDGET`] lookups are made in total.
 #[must_use]
 pub fn find_vein(
     world: &dyn World,
@@ -73,13 +85,34 @@ pub fn find_vein_report(
     max_chain: u32,
     radius: u32,
 ) -> VeinResult {
+    find_vein_budget(
+        world,
+        source,
+        accept,
+        max_chain,
+        radius,
+        DEFAULT_LOOKUP_BUDGET,
+    )
+}
+
+/// [`find_vein_report`] with an explicit lookup budget. When the budget runs out the search
+/// stops looking at new positions, still emits the blocks it has already linked (nearest first)
+/// and reports `capped` and `budget_hit`.
+#[must_use]
+pub fn find_vein_budget(
+    world: &dyn World,
+    source: Pos,
+    accept: &dyn Fn(&str) -> bool,
+    max_chain: u32,
+    radius: u32,
+    lookup_budget: usize,
+) -> VeinResult {
     let hard_capped = max_chain > HARD_MAX_CHAIN;
     let limit = max_chain.min(HARD_MAX_CHAIN) as usize;
     let radius = i32::try_from(radius.clamp(1, MAX_RADIUS)).unwrap_or(1);
     let mut out = VeinResult {
-        positions: Vec::new(),
-        capped: false,
         hard_capped,
+        ..VeinResult::default()
     };
     if limit == 0 {
         return out;
@@ -96,6 +129,7 @@ pub fn find_vein_report(
     seen.insert(source);
     // Frontier: linked, accepted blocks not yet emitted; `source` is the seed.
     let mut heap: BinaryHeap<Reverse<(Key, Pos)>> = BinaryHeap::new();
+    let mut found: HashMap<Pos, String> = HashMap::new();
     heap.push(Reverse((key(source), source)));
 
     while let Some(Reverse((_, cur))) = heap.pop() {
@@ -105,8 +139,13 @@ pub fn find_vein_report(
                 break;
             }
             out.positions.push(cur);
+            out.ids.push(found.remove(&cur).unwrap_or_default());
         }
-        for dy in -radius..=radius {
+        if out.budget_hit {
+            // No more lookups: only drain what is already linked.
+            continue;
+        }
+        'scan: for dy in -radius..=radius {
             let Some(y) = cur.y.checked_add(dy) else {
                 continue;
             };
@@ -122,7 +161,16 @@ pub fn find_vein_report(
                     if !seen.insert(p) {
                         continue;
                     }
-                    if world.block_at(p).is_some_and(|b| accept(&b)) {
+                    if out.lookups >= lookup_budget {
+                        out.budget_hit = true;
+                        out.capped = true;
+                        break 'scan;
+                    }
+                    out.lookups += 1;
+                    if let Some(id) = world.block_at(p)
+                        && accept(&id)
+                    {
+                        found.insert(p, id);
                         heap.push(Reverse((key(p), p)));
                     }
                 }

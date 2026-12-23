@@ -324,12 +324,12 @@ fn fill(template: &str, args: &[&str]) -> String {
     let mut out = String::with_capacity(template.len() + 16);
     let mut rest = template;
     let mut next = args.iter();
-    while let Some(at) = rest.find("{}") {
-        out.push_str(&rest[..at]);
+    while let Some((before, after)) = rest.split_once("{}") {
+        out.push_str(before);
         if let Some(arg) = next.next() {
             out.push_str(&escape(arg));
         }
-        rest = &rest[at + 2..];
+        rest = after;
     }
     out.push_str(rest);
     out

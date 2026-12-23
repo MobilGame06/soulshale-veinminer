@@ -19,11 +19,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use soulshale_plugin::abi::Uuid;
+use soulshale_plugin::abi::{Uuid, WorldHandle};
 use soulshale_plugin::scheduler::TaskId;
 
-use crate::control::{Control, GroupList, Info, Layer, ReloadReport};
-use crate::decide::{Budget, Cooldowns, lock};
+use crate::control::{Control, DebugReq, GroupList, Info, Layer, ReloadReport};
+use crate::decide::{Budget, Cooldowns, SearchCache, lock};
 use crate::engine::{Engine, EngineHandle, PlayerId};
 use crate::host::{BlockNames, SdkRegistry, SneakCache, normalize_id, valid_resource_id};
 use crate::model::{Config, Group, Overrides, PluginConfig, SettingError};
@@ -60,6 +60,13 @@ pub trait Effects: Send + Sync + 'static {
     /// The host's reason.
     fn refresh_config_file(&self) -> Result<(), String>;
     fn warn(&self, message: &str);
+    /// Runs a diagnostics request on the right owner and reports to `sender` later.
+    ///
+    /// # Errors
+    /// An immediate refusal.
+    fn debug(&self, _vm: &Veinminer, _req: DebugReq, _sender: Option<Uuid>) -> Result<(), String> {
+        Err("diagnostics need a running server".to_owned())
+    }
 }
 
 /// An [`Effects`] without a server: jobs run inline, nothing else happens. Used by
@@ -80,6 +87,61 @@ impl Effects for NullEffects {
     fn warn(&self, _: &str) {}
 }
 
+/// What `debug break` collects while the vein job of the player runs.
+#[derive(Clone, Debug, Default)]
+pub struct DebugWatch {
+    pub sender: Option<Uuid>,
+    pub start_tick: u64,
+    /// Damage of the held tool and exhaustion before the break.
+    pub damage_before: Option<u32>,
+    pub exhaustion_before: f64,
+    /// Blocks the engine broke (the first one, the dig, is counted separately).
+    pub broken: u32,
+    /// Merged drops seen: item count and xp.
+    pub drop_items: u32,
+    pub drop_xp: u32,
+}
+
+impl DebugWatch {
+    /// The one-line log summary of a finished `debug break`.
+    #[must_use]
+    pub fn summary(&self, now: u64, damage_after: Option<u32>, exhaustion_after: f64) -> String {
+        let damage = |d: Option<u32>| d.map_or_else(|| "-".to_owned(), |d| d.to_string());
+        format!(
+            "debug break done: engine blocks={} merged drops={} items + {} xp ticks={} \
+             tool damage {} -> {} exhaustion {:.3} -> {:.3}",
+            self.broken,
+            self.drop_items,
+            self.drop_xp,
+            now.saturating_sub(self.start_tick),
+            damage(self.damage_before),
+            damage(damage_after),
+            self.exhaustion_before,
+            exhaustion_after,
+        )
+    }
+}
+
+/// Ticks until a cooldown ends, found with the `ready` probe (`ready(t)`: is it over `t` ticks
+/// from now). Capped at one hour of ticks.
+#[must_use]
+pub fn cooldown_left(ready: impl Fn(u64) -> bool) -> u64 {
+    const CAP: u64 = 72_000;
+    if ready(0) {
+        return 0;
+    }
+    let (mut lo, mut hi) = (0, CAP);
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if ready(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
 /// Per-player state in memory (dropped on quit).
 #[derive(Clone, Debug, Default)]
 pub struct PlayerData {
@@ -97,7 +159,20 @@ pub struct JobInfo {
     pub handle: EngineHandle,
     /// The job merges drops (`mergeItemDrops`).
     pub merge: bool,
+    /// The block the vein grew from (where the merged drops are delivered).
+    pub source: Pos,
+    /// The world of the source block.
+    pub world: Option<WorldHandle>,
+    /// The tick of the last step of the job (a job that has not stepped for [`STUCK_TICKS`] is
+    /// dropped).
+    pub last_step: u64,
 }
+
+/// A job that has not stepped for this many ticks lost its task (the entity vanished) and is
+/// dropped by the sweep.
+pub const STUCK_TICKS: u64 = 400;
+/// Ticks a search result of the preview or `BlockDamage` stays valid for the same block.
+pub const SEARCH_REUSE_TICKS: u64 = 10;
 
 /// State that is not `Control` data: shared by handlers and tasks.
 pub struct Side {
@@ -123,6 +198,17 @@ pub struct Side {
     pub preview_tasks: Mutex<HashMap<PlayerId, TaskId>>,
     /// Players that currently carry the mining speed modifier.
     pub slowed: Mutex<HashSet<PlayerId>>,
+    /// `debug break` runs waiting for their job to end.
+    pub debug_watch: Mutex<HashMap<PlayerId, DebugWatch>>,
+    /// The persisted per-player switches (`players.json`): only players that differ from the
+    /// defaults are in here.
+    pub toggles: Mutex<HashMap<PlayerId, store::Toggles>>,
+    players_issued: AtomicU64,
+    players_done: Mutex<u64>,
+    /// The vein size `BlockDamage` found for a block (the same search is not repeated per tick).
+    pub damage_cache: SearchCache<(u32, f64)>,
+    /// The vein the preview found for a block.
+    pub preview_cache: SearchCache<Vec<Pos>>,
 }
 
 impl Side {
@@ -149,6 +235,12 @@ impl Side {
             stopped: AtomicBool::new(false),
             preview_tasks: Mutex::new(HashMap::new()),
             slowed: Mutex::new(HashSet::new()),
+            debug_watch: Mutex::new(HashMap::new()),
+            toggles: Mutex::new(HashMap::new()),
+            players_issued: AtomicU64::new(0),
+            players_done: Mutex::new(0),
+            damage_cache: SearchCache::default(),
+            preview_cache: SearchCache::default(),
         }
     }
 
@@ -181,8 +273,54 @@ impl Side {
         lock(&self.jobs).remove(&player);
         lock(&self.cancels).remove(&player);
         lock(&self.slowed).remove(&player);
+        lock(&self.debug_watch).remove(&player);
         self.cooldowns.forget(player);
         self.sneak.forget(player);
+        self.damage_cache.forget(player);
+        self.preview_cache.forget(player);
+    }
+
+    /// Clears the bookkeeping of a job whose task is gone (the cancel request, the guard of the
+    /// job's engine stay with the engine that owns them).
+    pub fn drop_job(&self, player: PlayerId) {
+        lock(&self.active).remove(&player);
+        lock(&self.jobs).remove(&player);
+        lock(&self.cancels).remove(&player);
+    }
+
+    /// The players whose job has not stepped for [`STUCK_TICKS`] at `now`.
+    #[must_use]
+    pub fn stuck_jobs(&self, now: u64) -> Vec<PlayerId> {
+        let jobs = lock(&self.jobs);
+        let mut out: Vec<PlayerId> = jobs
+            .iter()
+            .filter(|(_, j)| now.saturating_sub(j.last_step) > STUCK_TICKS)
+            .map(|(p, _)| *p)
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Records that the job of `player` stepped at `now`.
+    pub fn touch_job(&self, player: PlayerId, now: u64) {
+        if let Some(j) = lock(&self.jobs).get_mut(&player) {
+            j.last_step = now;
+        }
+    }
+
+    /// Asks every job whose source is in `world` to stop (a world unloads).
+    pub fn request_cancel_world(&self, world: WorldHandle) {
+        let players: Vec<PlayerId> = lock(&self.jobs)
+            .iter()
+            .filter(|(_, j)| {
+                j.world
+                    .is_none_or(|w| w.index == world.index && w.generation == world.generation)
+            })
+            .map(|(p, _)| *p)
+            .collect();
+        for p in players {
+            self.request_cancel(p, true);
+        }
     }
 
     #[must_use]
@@ -195,7 +333,11 @@ impl Side {
         lock(&self.players)
             .get(&player)
             .and_then(|p| p.enabled)
-            .unwrap_or(true)
+            .unwrap_or_else(|| {
+                !lock(&self.toggles)
+                    .get(&player)
+                    .is_some_and(|t| t.veinmining_off)
+            })
     }
 
     #[must_use]
@@ -299,14 +441,34 @@ pub fn valid_group_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
-/// The language code for a client locale (`de_de` gives `de`).
+/// Longest client locale kept (`de_de` is 5; the protocol allows 16).
+pub const MAX_LOCALE_CHARS: usize = 16;
+
+/// The language code for a client locale (`de_de` gives `de`). The text is client input: it is
+/// never sliced by byte index, so a multi-byte character anywhere cannot panic.
 #[must_use]
 pub fn language_of_locale(locale: &str) -> &'static str {
-    if locale.len() >= 2 && locale[..2].eq_ignore_ascii_case("de") {
+    let mut chars = locale.chars();
+    let first = chars.next().map(|c| c.to_ascii_lowercase());
+    let second = chars.next().map(|c| c.to_ascii_lowercase());
+    if first == Some('d') && second == Some('e') {
         "de"
     } else {
         "en"
     }
+}
+
+/// A client locale made safe to store: at most [`MAX_LOCALE_CHARS`] characters of
+/// `[A-Za-z0-9_-]`, cut on character boundaries; anything else is dropped. `None` when nothing is
+/// left.
+#[must_use]
+pub fn sanitize_locale(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .take(MAX_LOCALE_CHARS)
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .collect();
+    (!clean.is_empty()).then_some(clean)
 }
 
 impl Veinminer {
@@ -373,6 +535,65 @@ impl Veinminer {
         }
     }
 
+    /// Fills the per-player switches from `players.json` (start of the plugin).
+    pub fn load_toggles(&self, toggles: HashMap<PlayerId, store::Toggles>) {
+        {
+            let mut pv = lock(&self.preview);
+            for (id, t) in &toggles {
+                if t.preview_off {
+                    pv.set_enabled(*id, false);
+                }
+            }
+        }
+        *lock(&self.side.toggles) = toggles;
+    }
+
+    /// Sets one switch of `player`; an entry that is back at the defaults is removed. A new
+    /// non-default entry is only kept while the table has room ([`store::MAX_PLAYER_ENTRIES`]).
+    fn update_toggle(&self, player: PlayerId, change: impl FnOnce(&mut store::Toggles)) {
+        let snapshot = {
+            let mut map = lock(&self.side.toggles);
+            let known = map.contains_key(&player);
+            let mut t = map.get(&player).copied().unwrap_or_default();
+            change(&mut t);
+            if t.is_default() {
+                map.remove(&player);
+            } else if known || map.len() < store::MAX_PLAYER_ENTRIES {
+                map.insert(player, t);
+            } else {
+                return;
+            }
+            map.clone()
+        };
+        self.persist_players(snapshot);
+    }
+
+    /// Writes `players.json` (sequence numbered, on a background thread when possible).
+    fn persist_players(&self, snapshot: HashMap<PlayerId, store::Toggles>) {
+        let Some(dir) = self.side.data_dir.clone() else {
+            return;
+        };
+        let seq = self.side.players_issued.fetch_add(1, Ordering::SeqCst) + 1;
+        let side = Arc::clone(&self.side);
+        let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let mut done = lock(&side.players_done);
+            if seq <= *done {
+                return;
+            }
+            match store::save_players(&dir, &snapshot) {
+                Ok(()) => *done = seq,
+                Err(e) => {
+                    drop(done);
+                    side.effects
+                        .warn(&format!("could not save the player toggles: {e}"));
+                }
+            }
+        });
+        if let Err(job) = self.side.effects.spawn(job) {
+            job();
+        }
+    }
+
     /// Waits (at most two seconds) until every issued write has been tried, so a reload does not
     /// read the files before a change of a moment ago reached them.
     fn wait_writes(&self) {
@@ -401,8 +622,9 @@ impl Veinminer {
     // -----------------------------------------------------------------------------------------
 
     /// Reads `config.toml`, `settings.json` and `default_groups.json` from `dir`, validates
-    /// them and swaps them in. A broken `config.toml` is an error and changes nothing; a broken
-    /// JSON file is quarantined by the store and defaults are used (reported as a warning).
+    /// them and swaps them in. A broken `config.toml`, `settings.json` or `default_groups.json`
+    /// (a bad field, bad JSON) is an error that changes NOTHING: the running config stays, the
+    /// files stay where they are, and the reasons are reported.
     ///
     /// # Errors
     /// The reasons the plugin config could not be used.
@@ -412,7 +634,12 @@ impl Veinminer {
         let (plugin_config, mut warnings) =
             PluginConfig::parse_checked(&text).map_err(|e| vec![format!("config.toml: {e}")])?;
         warnings.extend(plugin_config.validate());
-        let loaded = store::load(dir);
+        let loaded = store::load_strict(dir).map_err(|errors| {
+            errors
+                .into_iter()
+                .map(|e| format!("{e} (kept the running settings)"))
+                .collect::<Vec<_>>()
+        })?;
         warnings.extend(loaded.notes);
         warnings.extend(loaded.config.validate(self.side.registry.as_ref()));
         let report = ReloadReport {
@@ -606,6 +833,7 @@ impl Control for Veinminer {
     fn set_player_enabled(&self, player: Uuid, on: bool) {
         let id = player.to_u128();
         lock(&self.side.players).entry(id).or_default().enabled = Some(on);
+        self.update_toggle(id, |t| t.veinmining_off = !on);
         if !on {
             self.side.request_cancel(id, true);
         }
@@ -625,6 +853,7 @@ impl Control for Veinminer {
         if !shown.is_empty() {
             self.side.effects.preview_off(id, shown);
         }
+        self.update_toggle(id, |t| t.preview_off = !on);
     }
 
     fn setting(&self, layer: Layer, key: &str) -> Option<String> {
@@ -849,6 +1078,10 @@ impl Control for Veinminer {
     fn enchant_remove(&self, player: Uuid) -> Result<(), String> {
         self.side.effects.enchant_remove(player);
         Ok(())
+    }
+
+    fn debug(&self, req: DebugReq, sender: Option<Uuid>) -> Result<(), String> {
+        self.side.effects.debug(self, req, sender)
     }
 
     fn explain(&self, block: &str, tool: Option<&str>) -> Option<Resolved> {
@@ -1197,6 +1430,10 @@ mod tests {
         assert!(vm.player_enabled(uuid(1)));
         vm.set_player_enabled(uuid(2), false);
         vm.side.forget_player(2);
+        // Persisted: the switch survives logout (and restarts, see `players.json`).
+        assert!(!vm.player_enabled(uuid(2)));
+        vm.set_player_enabled(uuid(2), true);
+        vm.side.forget_player(2);
         assert!(vm.player_enabled(uuid(2)));
     }
 
@@ -1234,6 +1471,9 @@ mod tests {
             JobInfo {
                 handle: EngineHandle::default(),
                 merge: true,
+                source: Pos::new(0, 0, 0),
+                world: None,
+                last_step: 0,
             },
         );
         vm.set_player_enabled(uuid(3), false);
@@ -1243,7 +1483,8 @@ mod tests {
         assert!(lock(&side.jobs).is_empty());
         assert!(side.cooldowns.is_empty());
         assert_eq!(side.sneak.get(3), None);
-        assert!(vm.player_enabled(uuid(3)));
+        // The switch is persisted: it survives the player's logout.
+        assert!(!vm.player_enabled(uuid(3)));
     }
 
     #[test]
@@ -1598,5 +1839,51 @@ mod tests {
             let _ = vm.delete_group(n);
         }
         assert!(vm.blocks().is_empty());
+    }
+
+    #[test]
+    fn debug_summary_is_one_line_with_everything() {
+        let w = DebugWatch {
+            start_tick: 100,
+            damage_before: Some(3),
+            exhaustion_before: 0.5,
+            broken: 12,
+            drop_items: 20,
+            drop_xp: 4,
+            ..DebugWatch::default()
+        };
+        let line = w.summary(130, Some(15), 0.75);
+        assert!(!line.contains('\n'));
+        for part in [
+            "blocks=12",
+            "20 items + 4 xp",
+            "ticks=30",
+            "damage 3 -> 15",
+            "0.500 -> 0.750",
+        ] {
+            assert!(line.contains(part), "{line}");
+        }
+        assert!(
+            w.summary(50, None, 0.0).contains("ticks=0"),
+            "a clock that went back never underflows"
+        );
+    }
+
+    #[test]
+    fn the_cooldown_left_is_found_by_probing() {
+        for left in [0_u64, 1, 2, 19, 20, 1000, 71_999] {
+            assert_eq!(cooldown_left(|t| t >= left), left);
+        }
+        assert_eq!(cooldown_left(|_| false), 72_000);
+    }
+
+    #[test]
+    fn the_default_effects_refuse_diagnostics_and_a_player_is_forgotten_with_its_watch() {
+        let vm = plain();
+        let req = DebugReq::State { player: uuid(3) };
+        assert!(vm.debug(req, None).is_err());
+        lock(&vm.side.debug_watch).insert(3, DebugWatch::default());
+        vm.side.forget_player(3);
+        assert!(lock(&vm.side.debug_watch).is_empty());
     }
 }

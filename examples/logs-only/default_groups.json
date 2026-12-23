@@ -1,0 +1,11 @@
+{
+  "groups": [
+    {
+      "name": "logs",
+      "blocks": ["#minecraft:logs"],
+      "tools": ["#minecraft:axes"],
+      "overrides": { "searchRadius": 2 },
+      "created": 1767225601
+    }
+  ]
+}

@@ -155,7 +155,7 @@ fn default_texts() {
     assert_eq!(get("miningSpeedModifier"), "0");
     assert_eq!(get("hungerPerBlock"), "0");
     assert_eq!(get("separateGroupMining"), "off");
-    assert_eq!(get("minEnchantLevel"), "1");
+    assert_eq!(get("minEnchantLevel"), "0");
     assert_eq!(get("metrics"), "off");
     assert_eq!(get_setting_text(&s, "nope"), None);
 }
@@ -248,10 +248,23 @@ fn search_radius_range() {
 }
 
 #[test]
+fn delay_is_capped_at_200_ticks() {
+    assert!(parse("delay", "200").is_ok());
+    bad_value("delay", "201");
+    bad_value("delay", "4294967295");
+    let mut s = Settings::default();
+    s.delay = u32::MAX;
+    let warnings = s.sanitize();
+    assert_eq!(s.delay, 200);
+    assert_eq!(warnings.len(), 1);
+}
+
+#[test]
 fn max_chain_and_delay_need_at_least_one() {
     for key in ["maxChain", "delay"] {
         assert!(parse(key, "1").is_ok());
-        assert!(parse(key, "4294967295").is_ok());
+        let biggest = if key == "delay" { "200" } else { "4294967295" };
+        assert!(parse(key, biggest).is_ok());
         assert!(parse(key, "007").is_ok());
         bad_value(key, "0");
         bad_value(key, "00");

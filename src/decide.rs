@@ -11,7 +11,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use crate::enchant;
 use crate::engine::{GameMode, PlayerId};
 use crate::model::{Config, MustSneak, Overrides, Settings};
-use crate::registry::Registry;
+use crate::registry::{self, Registry};
 
 /// Locks a mutex and ignores poisoning (a panicked handler must not disable the plugin).
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -41,6 +41,8 @@ pub enum Skip {
     Running,
     /// `needCorrectTool` and the tool is wrong for the block.
     WrongTool,
+    /// The player is dead.
+    Dead,
 }
 
 /// What is known before any rule is resolved (cheap checks first).
@@ -132,10 +134,67 @@ const FAMILIES: [(&str, &str); 4] = [
     ("minecraft:mineable/hoe", "minecraft:hoes"),
 ];
 
-/// `needCorrectTool`: a block that does not need a tool is always fine; a block that needs one
-/// (`requires_tool`, Vanilla's `requiresCorrectToolForDrops`) needs a tool of the family of its
-/// `mineable/*` tag. A block that needs a tool but is in no `mineable/*` tag accepts any tool.
-/// Tool tiers (stone, iron ...) are not compared.
+/// Tool materials of Vanilla with their tier (`needs_<tier>_tool` tags are relative to it).
+const MATERIALS: [(&str, u8); 7] = [
+    ("wooden", 0),
+    ("golden", 0),
+    ("copper", 1),
+    ("stone", 1),
+    ("iron", 2),
+    ("diamond", 3),
+    ("netherite", 4),
+];
+
+/// The block tags that demand a minimum tier, with that tier.
+const NEEDS: [(&str, u8); 3] = [
+    ("minecraft:needs_stone_tool", 1),
+    ("minecraft:needs_iron_tool", 2),
+    ("minecraft:needs_diamond_tool", 3),
+];
+
+/// The material of a tool id (`minecraft:iron_pickaxe` gives `iron`), `None` for any other id.
+fn material_of(tool: &str) -> Option<(&'static str, u8)> {
+    let name = tool.split_once(':').map_or(tool, |(_, n)| n);
+    MATERIALS
+        .iter()
+        .find(|(m, _)| {
+            name.strip_prefix(m)
+                .is_some_and(|rest| rest.starts_with('_'))
+        })
+        .copied()
+}
+
+/// A tier-aware guess when the server did not tell the tool's rules: the block must be in the
+/// `mineable/*` tag of the tool's family, must not be in `incorrect_for_<material>_tool` and must
+/// not need a higher tier (`needs_stone_tool`, `needs_iron_tool`, `needs_diamond_tool`). Tools of
+/// an unknown material are only checked against the family. A block that is in no `mineable/*`
+/// tag accepts any tool that is not excluded by the tier tags.
+fn tool_is_correct_by_tags(registry: &dyn Registry, block: &str, tool: &str) -> bool {
+    if let Some((material, tier)) = material_of(tool) {
+        let incorrect = format!("minecraft:incorrect_for_{material}_tool");
+        if registry.block_in_tag(&incorrect, block) {
+            return false;
+        }
+        if NEEDS
+            .iter()
+            .any(|(tag, needed)| *needed > tier && registry.block_in_tag(tag, block))
+        {
+            return false;
+        }
+    }
+    let mut in_any = false;
+    for (block_tag, item_tag) in FAMILIES {
+        if registry.block_in_tag(block_tag, block) {
+            in_any = true;
+            if registry.item_in_tag(item_tag, tool) {
+                return true;
+            }
+        }
+    }
+    !in_any
+}
+
+/// `needCorrectTool` without the server's tool rules: see [`tool_is_correct_with`].
 #[must_use]
 pub fn tool_is_correct(
     registry: &dyn Registry,
@@ -143,19 +202,317 @@ pub fn tool_is_correct(
     tool: Option<&str>,
     requires_tool: bool,
 ) -> bool {
+    tool_is_correct_with(registry, block, tool, requires_tool, None)
+}
+
+/// `needCorrectTool`: a block that does not need a tool is always fine. A block that needs one
+/// (`requires_tool`, Vanilla's `requiresCorrectToolForDrops`) is only fine when the held tool is
+/// correct FOR DROPS, tier included:
+///
+/// * with the tool's own rules (`rules`, from its `minecraft:tool` component) the answer is
+///   exactly Vanilla's `isCorrectToolForDrops`: the first rule whose block set holds the block
+///   and that has a `correct_for_drops` value decides, no such rule means false;
+/// * without them the tags decide ([`tool_is_correct_by_tags`]), so a wooden pickaxe is wrong
+///   for diamond ore;
+/// * an empty hand is never correct for a block that needs a tool.
+#[must_use]
+pub fn tool_is_correct_with(
+    registry: &dyn Registry,
+    block: &str,
+    tool: Option<&str>,
+    requires_tool: bool,
+    rules: Option<&ToolRules>,
+) -> bool {
     if !requires_tool {
         return true;
     }
-    let mut in_any = false;
-    for (block_tag, item_tag) in FAMILIES {
-        if registry.block_in_tag(block_tag, block) {
-            in_any = true;
-            if tool.is_some_and(|t| registry.item_in_tag(item_tag, t)) {
-                return true;
+    let Some(tool) = tool else {
+        return false;
+    };
+    match rules {
+        Some(rules) => rules.correct_for_drops(registry, block),
+        None => tool_is_correct_by_tags(registry, block, tool),
+    }
+}
+
+/// One rule of a `minecraft:tool` component.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ToolRule {
+    /// Block ids and `#tags` (normalised, `#` kept for tags).
+    blocks: Vec<String>,
+    correct: Option<bool>,
+}
+
+/// The `rules` of a tool's `minecraft:tool` component, as far as `needCorrectTool` needs them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolRules {
+    rules: Vec<ToolRule>,
+}
+
+impl ToolRules {
+    /// Parses the SNBT of the component (`{rules:[{blocks:"#minecraft:mineable/pickaxe",
+    /// correct_for_drops:true,speed:2.0}],default_mining_speed:1.0}`). `None` when the text has
+    /// no `rules` list or is not SNBT. Never panics, whatever the text.
+    #[must_use]
+    pub fn parse(snbt: &str) -> Option<Self> {
+        let root = Snbt::parse(snbt)?;
+        let Snbt::List(list) = root.get("rules")? else {
+            return None;
+        };
+        let mut rules = Vec::new();
+        for item in list {
+            let blocks = match item.get("blocks") {
+                Some(Snbt::Str(s) | Snbt::Raw(s)) => vec![registry::normalize_spec(s)],
+                Some(Snbt::List(l)) => l
+                    .iter()
+                    .filter_map(|e| match e {
+                        Snbt::Str(s) | Snbt::Raw(s) => Some(registry::normalize_spec(s)),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let correct = match item.get("correct_for_drops") {
+                Some(Snbt::Raw(v) | Snbt::Str(v)) => snbt_bool(v),
+                _ => None,
+            };
+            rules.push(ToolRule { blocks, correct });
+        }
+        Some(Self { rules })
+    }
+
+    /// Vanilla's `isCorrectToolForDrops` for `block`.
+    #[must_use]
+    pub fn correct_for_drops(&self, registry: &dyn Registry, block: &str) -> bool {
+        self.rules
+            .iter()
+            .find_map(|r| {
+                let hit = r.blocks.iter().any(|b| match b.strip_prefix('#') {
+                    Some(tag) => registry.block_in_tag(tag, block),
+                    None => b == block,
+                });
+                if hit { r.correct } else { None }
+            })
+            .unwrap_or(false)
+    }
+
+    /// Number of rules.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+}
+
+fn snbt_bool(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "true" | "1b" | "1" => Some(true),
+        "false" | "0b" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// A tiny SNBT reader: just enough structure for [`ToolRules`]. Numbers and `true`/`false` stay
+/// as raw text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Snbt {
+    Str(String),
+    Raw(String),
+    List(Vec<Snbt>),
+    Compound(Vec<(String, Snbt)>),
+}
+
+/// Deepest nesting the reader follows and longest text it reads.
+const SNBT_MAX_DEPTH: usize = 12;
+const SNBT_MAX_CHARS: usize = 64 * 1024;
+
+impl Snbt {
+    fn get(&self, key: &str) -> Option<&Snbt> {
+        match self {
+            Snbt::Compound(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn parse(text: &str) -> Option<Snbt> {
+        let chars: Vec<char> = text.chars().take(SNBT_MAX_CHARS + 1).collect();
+        if chars.len() > SNBT_MAX_CHARS {
+            return None;
+        }
+        let mut r = SnbtReader { chars, at: 0 };
+        let v = r.value(0)?;
+        r.skip_ws();
+        (r.at == r.chars.len()).then_some(v)
+    }
+}
+
+struct SnbtReader {
+    chars: Vec<char>,
+    at: usize,
+}
+
+impl SnbtReader {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.at).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while self.peek().is_some_and(char::is_whitespace) {
+            self.at += 1;
+        }
+    }
+
+    fn eat(&mut self, c: char) -> bool {
+        self.skip_ws();
+        if self.peek() == Some(c) {
+            self.at += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn quoted(&mut self) -> Option<String> {
+        let quote = self.peek()?;
+        self.at += 1;
+        let mut out = String::new();
+        loop {
+            let c = self.peek()?;
+            self.at += 1;
+            if c == quote {
+                return Some(out);
+            }
+            if c == '\\' {
+                let next = self.peek()?;
+                self.at += 1;
+                out.push(next);
+            } else {
+                out.push(c);
             }
         }
     }
-    !in_any
+
+    fn unquoted(&mut self, stops: &[char]) -> Option<String> {
+        let begin = self.at;
+        while self.peek().is_some_and(|c| !stops.contains(&c)) {
+            self.at += 1;
+        }
+        let text: String = self.chars.get(begin..self.at)?.iter().collect();
+        let text = text.trim().to_owned();
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn value(&mut self, depth: usize) -> Option<Snbt> {
+        if depth > SNBT_MAX_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            '{' => {
+                self.at += 1;
+                let mut entries = Vec::new();
+                if self.eat('}') {
+                    return Some(Snbt::Compound(entries));
+                }
+                loop {
+                    self.skip_ws();
+                    let key = match self.peek()? {
+                        '"' | '\'' => self.quoted()?,
+                        _ => self.unquoted(&[':', ',', '}'])?,
+                    };
+                    if !self.eat(':') {
+                        return None;
+                    }
+                    entries.push((key, self.value(depth + 1)?));
+                    if self.eat(',') {
+                        continue;
+                    }
+                    return self.eat('}').then_some(Snbt::Compound(entries));
+                }
+            }
+            '[' => {
+                self.at += 1;
+                let mut items = Vec::new();
+                if self.eat(']') {
+                    return Some(Snbt::List(items));
+                }
+                loop {
+                    items.push(self.value(depth + 1)?);
+                    if self.eat(',') {
+                        continue;
+                    }
+                    return self.eat(']').then_some(Snbt::List(items));
+                }
+            }
+            '"' | '\'' => self.quoted().map(Snbt::Str),
+            _ => self.unquoted(&[',', ']', '}']).map(Snbt::Raw),
+        }
+    }
+}
+
+/// Most players a [`SearchCache`] remembers.
+pub const SEARCH_CACHE_MAX: usize = 1024;
+
+/// A stored search: the tick, the block position and the result.
+type CacheEntry<T> = (u64, (i32, i32, i32), T);
+
+/// The last search result of each player, valid while the player aims at the same block and the
+/// entry is young: the preview and `BlockDamage` repeat the same search every few ticks, this
+/// answers the repeats without another search.
+#[derive(Debug)]
+pub struct SearchCache<T> {
+    entries: Mutex<HashMap<PlayerId, CacheEntry<T>>>,
+}
+
+impl<T> Default for SearchCache<T> {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<T: Clone> SearchCache<T> {
+    /// The cached result for `player` when it was stored for `at` at most `max_age` ticks ago.
+    #[must_use]
+    pub fn get(&self, player: PlayerId, now: u64, at: (i32, i32, i32), max_age: u64) -> Option<T> {
+        let map = lock(&self.entries);
+        let (stored, pos, value) = map.get(&player)?;
+        (*pos == at && now.saturating_sub(*stored) <= max_age).then(|| value.clone())
+    }
+
+    /// Stores the result (the map never holds more than [`SEARCH_CACHE_MAX`] players: a new
+    /// player is not remembered while it is full).
+    pub fn put(&self, player: PlayerId, now: u64, at: (i32, i32, i32), value: T) {
+        let mut map = lock(&self.entries);
+        if map.len() >= SEARCH_CACHE_MAX && !map.contains_key(&player) {
+            return;
+        }
+        map.insert(player, (now, at, value));
+    }
+
+    pub fn forget(&self, player: PlayerId) {
+        lock(&self.entries).remove(&player);
+    }
+
+    /// Drops entries older than `max_age` ticks.
+    pub fn sweep(&self, now: u64, max_age: u64) {
+        lock(&self.entries).retain(|_, (stored, _, _)| now.saturating_sub(*stored) <= max_age);
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        lock(&self.entries).len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// A mirror of the cooldowns, so the break handler does not need the engine of a running job
@@ -542,8 +899,14 @@ mod tests {
             Some("minecraft:iron_pickaxe"),
             true
         ));
-        // In no mineable tag: any tool, even none.
-        assert!(tool_is_correct(&r, "minecraft:sand", None, true));
+        // In no mineable tag: any tool, but an empty hand is never correct for a block that needs one.
+        assert!(tool_is_correct(
+            &r,
+            "minecraft:sand",
+            Some("minecraft:stick"),
+            true
+        ));
+        assert!(!tool_is_correct(&r, "minecraft:sand", None, true));
         // Odd ids never panic.
         assert!(tool_is_correct(&r, "", Some(""), true));
     }

@@ -1,0 +1,17 @@
+# soulshale-veinminer plugin config (examples/config.toml).
+language = "auto"
+
+[engine]
+blocks_per_tick = 8
+global_blocks_per_tick = 256
+mspt_brake = 40.0
+
+[preview]
+enabled = true
+interval_ticks = 5
+max_blocks = 64
+highlight_block = "minecraft:glass"
+
+[enchant]
+data_key = "soulshale_veinminer:level"
+lore = true

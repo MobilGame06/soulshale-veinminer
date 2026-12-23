@@ -34,8 +34,11 @@ use crate::model::Config;
 use crate::plugin::{Veinminer, plugin_config_or_default, read_config_text};
 use crate::wiring::SdkEffects;
 
+/// The preset a first start writes into `default_groups.json`.
+pub const FIRST_START_PRESET: &str = "ores";
+
 /// Permission nodes and their defaults.
-pub const PERMISSIONS: [(&str, PermissionDefault); 11] = [
+pub const PERMISSIONS: [(&str, PermissionDefault); 12] = [
     ("soulshale-veinminer.use", PermissionDefault::True),
     ("soulshale-veinminer.blocks", PermissionDefault::Op),
     ("soulshale-veinminer.groups", PermissionDefault::Op),
@@ -47,13 +50,22 @@ pub const PERMISSIONS: [(&str, PermissionDefault); 11] = [
     ("soulshale-veinminer.player", PermissionDefault::True),
     ("soulshale-veinminer.enchant", PermissionDefault::Op),
     ("soulshale-veinminer.bypass_cooldown", PermissionDefault::Op),
+    ("soulshale-veinminer.debug", PermissionDefault::Op),
 ];
 
 /// Loads `settings.json` and `default_groups.json` and writes the defaults of a missing file
-/// (first start), so admins find them to edit. Returns the config and the notes to log.
+/// (first start), so admins find them to edit. When `default_groups.json` does not exist yet it
+/// starts with the `ores` preset (the original mod is preconfigured for ores and pickaxes); an
+/// existing file is never changed. Returns the config and the notes to log.
 #[must_use]
 pub fn load_runtime_config(dir: &Path) -> (Config, Vec<String>) {
-    let loaded = store::load(dir);
+    let groups_existed = store::path_of(dir, store::GROUPS_FILE).exists();
+    let mut loaded = store::load(dir);
+    if !groups_existed && let Err(e) = presets::apply(&mut loaded.config, FIRST_START_PRESET) {
+        loaded
+            .notes
+            .push(format!("could not add the `{e}` preset on the first start"));
+    }
     let mut notes = loaded.notes;
     let missing = !store::path_of(dir, store::SETTINGS_FILE).exists()
         || !store::path_of(dir, store::GROUPS_FILE).exists();
@@ -98,9 +110,16 @@ impl ConcurrentPlugin for Veinminer {
             plugin_config,
             Arc::new(registry.clone()),
             effects.clone(),
-            dir,
+            dir.clone(),
         );
         effects.attach(&vm);
+        if let Some(d) = &dir {
+            let (toggles, notes) = store::load_players(d);
+            for note in notes {
+                soulshale_plugin::warn!("{note}");
+            }
+            vm.load_toggles(toggles);
+        }
         commands::register(load)?;
         wiring::register(load, &vm, &registry)?;
         Ok(vm)
@@ -110,13 +129,16 @@ impl ConcurrentPlugin for Veinminer {
         wiring::enable(self)
     }
 
-    fn disable(&self, _ctx: &Ctx<'_>) -> Result<()> {
-        wiring::disable(self);
+    fn disable(&self, ctx: &Ctx<'_>) -> Result<()> {
+        wiring::disable(self, ctx);
         Ok(())
     }
 }
 
 soulshale_plugin::export_plugin!(concurrent Veinminer);
+
+#[cfg(test)]
+mod review_tests;
 
 #[cfg(test)]
 #[allow(clippy::field_reassign_with_default)]
@@ -137,7 +159,7 @@ mod tests {
         let declared: Vec<&str> = PERMISSIONS.iter().map(|(n, _)| *n).collect();
         for sub in [
             "use", "blocks", "groups", "toggle", "settings", "info", "reload", "preview", "player",
-            "enchant",
+            "enchant", "debug",
         ] {
             let node = format!("{}.{sub}", commands::PREFIX);
             assert!(declared.contains(&node.as_str()), "{node}");
@@ -173,7 +195,7 @@ mod tests {
     fn first_start_writes_the_default_files() {
         let dir = scratch("first");
         let (config, notes) = load_runtime_config(&dir);
-        assert_eq!(config, Config::default());
+        assert_eq!(config.settings, Config::default().settings);
         assert!(notes.is_empty(), "{notes:?}");
         assert!(dir.join(store::SETTINGS_FILE).exists());
         assert!(dir.join(store::GROUPS_FILE).exists());
@@ -202,7 +224,7 @@ mod tests {
     fn a_missing_data_folder_does_not_panic() {
         let dir = scratch("gone").join("not").join("there");
         let (config, notes) = load_runtime_config(&dir);
-        assert_eq!(config, Config::default());
+        assert_eq!(config.settings, Config::default().settings);
         let _ = notes; // whether the store creates the folders is its business
     }
 }

@@ -120,8 +120,7 @@ pub fn split_list_elements(snbt: &str) -> Option<Vec<String>> {
 #[must_use]
 pub fn is_marker_element(element: &str) -> bool {
     let mut rest = element;
-    while let Some(i) = rest.find(LORE_PREFIX) {
-        let after = &rest[i + LORE_PREFIX.len()..];
+    while let Some((_, after)) = rest.split_once(LORE_PREFIX) {
         let word: String = after
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric())

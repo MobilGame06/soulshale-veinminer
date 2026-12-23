@@ -36,7 +36,7 @@ use soulshale_plugin::abi::Uuid;
 use soulshale_plugin::prelude::*;
 use soulshale_plugin::{Concurrent, Invocation, Load, Sender};
 
-use crate::control::{Control, GroupList, Layer};
+use crate::control::{Control, DebugReq, GroupList, Layer};
 use crate::lang::{Msg, msg};
 use crate::model::{OVERRIDABLE_KEYS, SETTING_KEYS, SettingError};
 
@@ -97,6 +97,10 @@ pub enum Action {
     EnchantRemove,
     PlayerToggle,
     PreviewToggle,
+    DebugBreak,
+    DebugVein,
+    DebugHold,
+    DebugState,
 }
 
 impl Action {
@@ -131,6 +135,10 @@ impl Action {
         Action::EnchantRemove,
         Action::PlayerToggle,
         Action::PreviewToggle,
+        Action::DebugBreak,
+        Action::DebugVein,
+        Action::DebugHold,
+        Action::DebugState,
     ];
 
     /// The permission node an action needs (`soulshale-veinminer.use` for help).
@@ -163,6 +171,9 @@ impl Action {
             Action::EnchantGive | Action::EnchantRemove => NODE_ENCHANT,
             Action::PlayerToggle => NODE_PLAYER,
             Action::PreviewToggle => NODE_PREVIEW,
+            Action::DebugBreak | Action::DebugVein | Action::DebugHold | Action::DebugState => {
+                NODE_DEBUG
+            }
         }
     }
 }
@@ -177,6 +188,7 @@ const NODE_RELOAD: &str = "soulshale-veinminer.reload";
 const NODE_PREVIEW: &str = "soulshale-veinminer.preview";
 const NODE_PLAYER: &str = "soulshale-veinminer.player";
 const NODE_ENCHANT: &str = "soulshale-veinminer.enchant";
+const NODE_DEBUG: &str = "soulshale-veinminer.debug";
 
 // ---------------------------------------------------------------------------------------------
 // Pure argument handling.
@@ -348,7 +360,7 @@ pub fn page_of<T>(items: &[T], page: i64) -> Result<(&[T], usize, usize), usize>
     }
     let from = (page - 1) * PAGE_SIZE;
     let to = (from + PAGE_SIZE).min(items.len());
-    Ok((&items[from..to], page, pages))
+    Ok((items.get(from..to).unwrap_or_default(), page, pages))
 }
 
 /// One help entry.
@@ -536,6 +548,115 @@ pub fn help_lines(lang: &str, shown: &[&HelpEntry]) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Hidden diagnostics (`/veinminer debug`, OP only, never in `help`).
+// ---------------------------------------------------------------------------------------------
+
+/// Farthest a debug target block may be from the player (blocks).
+pub const DEBUG_MAX_REACH: f64 = 128.0;
+/// Most items `debug hold` gives.
+pub const DEBUG_MAX_COUNT: i32 = 64;
+/// Horizontal coordinate limit of the world.
+const COORD_LIMIT: u64 = 30_000_000;
+/// Vertical coordinate limit (generous).
+const COORD_LIMIT_Y: u64 = 2048;
+
+/// The three integers of a debug position (negative values are fine).
+///
+/// # Errors
+/// [`BadInput`] when one is missing or outside the world.
+pub fn parse_coords(
+    x: Option<i64>,
+    y: Option<i64>,
+    z: Option<i64>,
+) -> Result<(i32, i32, i32), BadInput> {
+    let (Some(x), Some(y), Some(z)) = (x, y, z) else {
+        return Err(BadInput);
+    };
+    if x.unsigned_abs() > COORD_LIMIT
+        || z.unsigned_abs() > COORD_LIMIT
+        || y.unsigned_abs() > COORD_LIMIT_Y
+    {
+        return Err(BadInput);
+    }
+    let int = |v: i64| i32::try_from(v).map_err(|_| BadInput);
+    Ok((int(x)?, int(y)?, int(z)?))
+}
+
+/// The item id and count of `debug hold`: a plain item id (no tag), count 1 to 64 (default 1).
+///
+/// # Errors
+/// [`BadInput`] for a bad id or count.
+pub fn parse_hold(item: Option<&str>, count: Option<i64>) -> Result<(String, u32), BadInput> {
+    let id = normalize_spec(item.unwrap_or(""))?;
+    if id.starts_with('#') {
+        return Err(BadInput);
+    }
+    let count = count.unwrap_or(1);
+    if !(1..=i64::from(DEBUG_MAX_COUNT)).contains(&count) {
+        return Err(BadInput);
+    }
+    Ok((id, u32::try_from(count).map_err(|_| BadInput)?))
+}
+
+/// Whether the block is within `max` blocks of the feet position `from`.
+#[must_use]
+pub fn within_reach(from: (f64, f64, f64), to: (i32, i32, i32), max: f64) -> bool {
+    let d = |a: f64, b: i32| a - f64::from(b);
+    let (dx, dy, dz) = (d(from.0, to.0), d(from.1, to.1), d(from.2, to.2));
+    (dx * dx + dy * dy + dz * dz).sqrt() <= max
+}
+
+/// Why a debug target is refused (`None` = fine). The order is the order of the checks.
+#[must_use]
+pub fn refuse_reason(online: bool, in_reach: bool, loaded: bool) -> Option<&'static str> {
+    if !online {
+        Some("the player is not online")
+    } else if !in_reach {
+        Some("the position is too far from the player")
+    } else if !loaded {
+        Some("the position is not loaded")
+    } else {
+        None
+    }
+}
+
+fn debug_cmd<T: Control>(t: &T, req: &Req<'_>, o: &mut Out, action: Action) -> i32 {
+    let a = &req.args;
+    let Some(&player) = a.players.first() else {
+        let typed = a.player_text.as_deref().unwrap_or("");
+        return o.no(Msg::PlayerNotFound, &[&shorten(typed, 40)]);
+    };
+    let pos = || {
+        parse_coords(a.x, a.y, a.z).map_err(|BadInput| {
+            let text: Vec<String> = [a.x, a.y, a.z]
+                .iter()
+                .map(|v| v.map_or_else(String::new, |v| v.to_string()))
+                .collect();
+            text.join(" ")
+        })
+    };
+    let built = match action {
+        Action::DebugBreak => pos().map(|pos| DebugReq::Break { player, pos }),
+        Action::DebugVein => pos().map(|pos| DebugReq::Vein { player, pos }),
+        Action::DebugHold => parse_hold(a.item.as_deref(), a.count)
+            .map(|(item, count)| DebugReq::Hold {
+                player,
+                item,
+                count,
+            })
+            .map_err(|BadInput| shorten(a.item.as_deref().unwrap_or(""), 40)),
+        _ => Ok(DebugReq::State { player }),
+    };
+    match built {
+        Ok(request) => match t.debug(request, req.sender) {
+            Ok(()) => o.ok(Msg::ListEntry, &["debug: queued, the result follows"]),
+            Err(why) => o.why(&why),
+        },
+        Err(typed) => o.no(Msg::BadNumber, &[&shorten(&typed, 40)]),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Tab completion helpers.
 // ---------------------------------------------------------------------------------------------
 
@@ -620,6 +741,12 @@ pub struct Args {
     pub players: Vec<Uuid>,
     /// What was typed for the player (for the "not found" reply).
     pub player_text: Option<String>,
+    /// `debug`: the block position, the item and the count.
+    pub x: Option<i64>,
+    pub y: Option<i64>,
+    pub z: Option<i64>,
+    pub item: Option<String>,
+    pub count: Option<i64>,
 }
 
 /// One command run.
@@ -769,6 +896,9 @@ fn dispatch<T: Control>(t: &T, req: &Req<'_>, action: Action, o: &mut Out) -> i3
         Action::EnchantRemove => enchant(t, req, o, false),
         Action::PlayerToggle => switch(t, req, o, true),
         Action::PreviewToggle => switch(t, req, o, false),
+        Action::DebugBreak | Action::DebugVein | Action::DebugHold | Action::DebugState => {
+            debug_cmd(t, req, o, action)
+        }
     }
 }
 
@@ -1180,11 +1310,14 @@ fn preset_apply<T: Control>(t: &T, a: &Args, o: &mut Out) -> i32 {
 // Host glue.
 // ---------------------------------------------------------------------------------------------
 
-/// Whether the sender may use a node. The console (and anything that is not a player) may do
-/// everything; a player is asked on the server.
+/// Whether the sender may use a node. The console and command blocks may do everything; a
+/// player, and an entity an operator runs commands as (`/execute as <player>`), is asked on the
+/// server (an entity that is not a player has no permissions).
 fn sender_has(inv: &Invocation<'_>, node: &str) -> bool {
     match inv.sender() {
-        Sender::Player(uuid) => Player::new(uuid).has_permission(node).unwrap_or(false),
+        Sender::Player(uuid) | Sender::Entity(uuid) => {
+            Player::new(uuid).has_permission(node).unwrap_or(false)
+        }
         _ => true,
     }
 }
@@ -1203,6 +1336,11 @@ fn read_args(inv: &Invocation<'_>) -> Args {
         page: inv.int("page"),
         players: inv.players("player"),
         player_text: text("player"),
+        x: inv.int("x"),
+        y: inv.int("y"),
+        z: inv.int("z"),
+        item: text("item"),
+        count: inv.int("count"),
     }
 }
 
@@ -1308,6 +1446,44 @@ fn on_off<T: Control>(action: Action) -> Cmd<T> {
     leaf(arg("state", ArgType::Bool), action)
 }
 
+fn coord<T: Control>(name: &str) -> Cmd<T> {
+    arg(
+        name,
+        ArgType::Integer {
+            min: None,
+            max: None,
+        },
+    )
+}
+
+/// The hidden `debug` subtree: only senders with the node see it or can complete it.
+fn debug_tree<T: Control>() -> Cmd<T> {
+    let player = || arg::<T>("player", ArgType::Player);
+    let at = |name: &str, action| {
+        sub(name, "debug")
+            .then(player().then(coord("x").then(coord("y").then(leaf(coord("z"), action)))))
+    };
+    // A namespaced id (`minecraft:diamond_pickaxe`) is not a single `Word` for the command
+    // parser (it stops at `:`), so the item is a registry resource the client completes.
+    let item = arg::<T>("item", ArgType::Resource("minecraft:item"))
+        .suggests(|t, _, req| Ok(complete(req.remaining(), t.suggest_items())))
+        .then(leaf(
+            arg(
+                "count",
+                ArgType::Integer {
+                    min: Some(1),
+                    max: Some(DEBUG_MAX_COUNT),
+                },
+            ),
+            Action::DebugHold,
+        ));
+    sub("debug", "debug")
+        .then(at("break", Action::DebugBreak))
+        .then(at("vein", Action::DebugVein))
+        .then(sub("hold", "debug").then(player().then(leaf(item, Action::DebugHold))))
+        .then(sub("state", "debug").then(leaf(player(), Action::DebugState)))
+}
+
 fn root<T: Control>(name: &str) -> Cmd<T> {
     let blocks = leaf(sub("blocks", "blocks"), Action::BlocksList)
         .then(leaf(sub("list", "blocks"), Action::BlocksList).then(page_arg(Action::BlocksList)))
@@ -1388,6 +1564,7 @@ fn root<T: Control>(name: &str) -> Cmd<T> {
         .then(leaf(sub("reload", "reload"), Action::Reload))
         .then(sub("player", "player").then(on_off(Action::PlayerToggle)))
         .then(sub("preview", "preview").then(on_off(Action::PreviewToggle)))
+        .then(debug_tree())
 }
 
 /// Registers `/veinminer` and `/vm`.

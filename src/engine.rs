@@ -31,6 +31,9 @@ pub struct Tool {
     pub max_damage: u32,
     /// Level of the veinminer marker (0 = none), see `enchant.rs`.
     pub marker_level: u32,
+    /// The SNBT of the `minecraft:tool` component (the rules that say which blocks drop with
+    /// this tool), when the server told it.
+    pub rules: Option<String>,
 }
 
 /// Result of one break attempt.
@@ -41,6 +44,57 @@ pub enum BreakOutcome {
     Refused,
     /// The chunk is not loaded: skip the block.
     Unloaded,
+}
+
+/// What [`Host::check_target`] found right before a break.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetCheck {
+    /// Still the block that was planned, loaded and near the player.
+    Ok,
+    /// The block is a different one now (or the position cannot be read): skip it.
+    Changed,
+    /// The chunk is not loaded: skip the block.
+    Unloaded,
+    /// The player is too far from the block: the job stops.
+    TooFar,
+    /// The player is dead: the job stops.
+    Dead,
+}
+
+/// One kind of dropped item, with its count. `snbt` is the SNBT of ONE such item with all its
+/// components (shulker contents, banner patterns, enchantments, names ...); `None` is a plain
+/// item of that id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DropItem {
+    pub id: String,
+    pub count: u32,
+    pub snbt: Option<String>,
+}
+
+impl DropItem {
+    /// A plain item (no components).
+    #[must_use]
+    pub fn plain(id: &str, count: u32) -> Self {
+        Self {
+            id: id.to_owned(),
+            count,
+            snbt: None,
+        }
+    }
+
+    /// An item with its full component data.
+    #[must_use]
+    pub fn with_snbt(id: &str, count: u32, snbt: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            count,
+            snbt: Some(snbt.to_owned()),
+        }
+    }
+
+    fn same_kind(&self, other: &Self) -> bool {
+        self.id == other.id && self.snbt == other.snbt
+    }
 }
 
 /// Everything the engine needs from the server. Implemented by `host::SdkHost` and by test fakes.
@@ -54,21 +108,41 @@ pub trait Host {
     fn has_permission(&self, player: PlayerId, node: &str) -> bool;
     /// The main-hand tool.
     fn held_tool(&self, player: PlayerId) -> Tool;
-    /// Breaks one block as the player (vanilla path: events, loot, durability, 0.005 exhaustion).
-    fn break_block_as_player(&self, player: PlayerId, pos: Pos) -> BreakOutcome;
-    /// Damages the held tool by `amount` outside the vanilla path. Returns false when it broke.
-    fn damage_tool(&self, player: PlayerId, amount: u32) -> bool;
+    /// The id of the main-hand item, empty for an empty hand (cheaper than [`Host::held_tool`]).
+    fn held_id(&self, player: PlayerId) -> String {
+        norm_tool_id(&self.held_tool(player).id).to_owned()
+    }
+    /// Whether the player is dead.
+    fn is_dead(&self, _player: PlayerId) -> bool {
+        false
+    }
+    /// Re-validates a planned block right before it is broken: still `expect` (when given),
+    /// loaded, near the player, player alive.
+    fn check_target(&self, _player: PlayerId, _pos: Pos, _expect: Option<&str>) -> TargetCheck {
+        TargetCheck::Ok
+    }
+    /// Breaks one block as the player: the vanilla path with its events, loot, tool damage
+    /// (Unbreaking included) and exhaustion. `charge_durability` false undoes the tool damage
+    /// (`durabilityDecrease` off); the vanilla exhaustion always stays.
+    fn break_block_as_player(
+        &self,
+        player: PlayerId,
+        pos: Pos,
+        charge_durability: bool,
+    ) -> BreakOutcome;
     /// Adds `amount` exhaustion (`hungerPerBlock`).
     fn add_exhaustion(&self, player: PlayerId, amount: f32);
-    /// Spawns an item stack at `pos` in the player's world.
-    fn spawn_item(&self, player: PlayerId, pos: Pos, item: &str, count: u32);
+    /// Spawns an item stack at `pos` (the host picks the world; when the source is gone it
+    /// hands the items to the player instead).
+    fn spawn_item(&self, player: PlayerId, pos: Pos, item: &DropItem);
     /// Spawns experience at `pos`.
     fn spawn_xp(&self, player: PlayerId, pos: Pos, amount: u32);
 }
 
 /// Most positions one job may queue (memory bound; longer veins are truncated, nearest first).
 pub const MAX_QUEUE: usize = 4096;
-/// Most distinct item kinds one merged-drop bag holds (extra kinds are ignored).
+/// Most distinct item kinds one merged-drop bag holds. A drop that would add more is left alone
+/// (it drops normally at the block).
 pub const MAX_BAG_KINDS: usize = 512;
 /// Cooldown bypass permission node, checked by [`Engine::start`] through the host.
 pub const PERM_BYPASS_COOLDOWN: &str = "soulshale-veinminer.bypass_cooldown";
@@ -99,8 +173,12 @@ pub enum StopReason {
     Spectator,
     /// The main-hand item is a different item than at the start.
     ToolChanged,
-    /// The tool is gone (broke or was removed) or `damage_tool` reported that it broke.
+    /// The tool is gone: it broke or was removed, the hand is empty.
     ToolBroken,
+    /// The player died.
+    Dead,
+    /// The player is too far from the blocks.
+    TooFar,
 }
 
 /// State shared with the event handlers without taking the engine lock: the engine is borrowed
@@ -137,22 +215,40 @@ impl Shared {
         }
     }
 
-    fn record(&self, player: PlayerId, items: &[(String, u32)], xp: u32) {
+    /// Adds the items and the xp to the bag of `player`. Returns whether they were taken: false
+    /// when the player has no bag, or when the new kinds would not fit ([`MAX_BAG_KINDS`]); then
+    /// nothing is recorded and the caller must leave the drops alone.
+    fn record(&self, player: PlayerId, items: &[DropItem], xp: u32) -> bool {
         let mut bags = lock(&self.bags);
         let Some(bag) = bags.get_mut(&player) else {
-            return;
+            return false;
         };
-        for (id, n) in items {
-            if id.is_empty() || *n == 0 {
+        let mut fresh: Vec<&DropItem> = Vec::new();
+        for item in items {
+            if item.id.is_empty()
+                || item.count == 0
+                || bag.items.iter().any(|b| b.same_kind(item))
+                || fresh.iter().any(|b| b.same_kind(item))
+            {
                 continue;
             }
-            if let Some(entry) = bag.items.iter_mut().find(|(i, _)| i == id) {
-                entry.1 = entry.1.saturating_add(*n);
-            } else if bag.items.len() < MAX_BAG_KINDS {
-                bag.items.push((id.clone(), *n));
+            fresh.push(item);
+        }
+        if bag.items.len() + fresh.len() > MAX_BAG_KINDS {
+            return false;
+        }
+        for item in items {
+            if item.id.is_empty() || item.count == 0 {
+                continue;
+            }
+            if let Some(entry) = bag.items.iter_mut().find(|b| b.same_kind(item)) {
+                entry.count = entry.count.saturating_add(item.count);
+            } else {
+                bag.items.push(item.clone());
             }
         }
         bag.xp = bag.xp.saturating_add(xp);
+        true
     }
 }
 
@@ -169,8 +265,25 @@ impl EngineHandle {
     }
 
     /// Same as [`Engine::record_drops`].
-    pub fn record_drops(&self, player: PlayerId, items: &[(String, u32)], xp: u32) {
-        self.0.record(player, items, xp);
+    pub fn record_drops(&self, player: PlayerId, items: &[(String, u32)], xp: u32) -> bool {
+        let items: Vec<DropItem> = items
+            .iter()
+            .map(|(id, n)| DropItem::plain(id, *n))
+            .collect();
+        self.0.record(player, &items, xp)
+    }
+
+    /// Same as [`Engine::record_items`].
+    pub fn record_items(&self, player: PlayerId, items: &[DropItem], xp: u32) -> bool {
+        self.0.record(player, items, xp)
+    }
+
+    /// Takes the merged drops collected so far (the bag is gone afterwards). For the handlers
+    /// that end a job from outside its task (quit, world unload, disable): they deliver the bag
+    /// themselves, so nothing a job already destroyed is lost.
+    #[must_use]
+    pub fn take_bag(&self, player: PlayerId) -> Option<DropBag> {
+        lock(&self.0.bags).remove(&player)
     }
 }
 
@@ -181,12 +294,16 @@ pub struct Job {
     pub source: Pos,
     /// Positions still to break, nearest first.
     pub queue: Vec<Pos>,
+    /// The block id each position held when the vein was planned. A position without an entry is
+    /// not re-checked against an id.
+    pub expect: HashMap<Pos, String>,
     /// Effective settings snapshot taken at start.
     pub settings: Settings,
     /// Tick of the next pass for this job.
     pub next_tick: u64,
     pub broken: u32,
-    /// Item id of the tool at the start (empty for an empty hand); a different one stops the job.
+    /// Item id of the tool when the vein was planned (empty for an empty hand); a different one
+    /// stops the job, and so does an empty hand when it had a tool.
     pub tool_id: String,
 }
 
@@ -197,6 +314,22 @@ pub enum StartRefusal {
     AlreadyRunning,
     Guarded,
     EmptyVein,
+}
+
+/// Everything a vein needs to start.
+#[derive(Clone, Debug)]
+pub struct StartSpec {
+    pub player: PlayerId,
+    pub source: Pos,
+    pub vein: Vec<Pos>,
+    /// The block id of each position of `vein` (same order; may be empty or shorter: positions
+    /// without an id are not re-checked against one).
+    pub expect: Vec<String>,
+    pub settings: Settings,
+    pub bypass_cooldown: bool,
+    /// The tool id read when the vein was planned (at the start of the first break). `None`
+    /// reads it from the host now.
+    pub tool_id: Option<String>,
 }
 
 /// What one [`Engine::tick`] did.
@@ -223,8 +356,16 @@ pub struct TickReport {
 /// Merged drops of a running job (`mergeItemDrops`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DropBag {
-    pub items: Vec<(String, u32)>,
+    pub items: Vec<DropItem>,
     pub xp: u32,
+}
+
+impl DropBag {
+    /// Whether nothing was collected.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.xp == 0
+    }
 }
 
 fn norm_tool_id(id: &str) -> &str {
@@ -246,16 +387,20 @@ fn contained<T>(fallback: T, f: impl FnOnce() -> T) -> T {
 ///   the remaining due jobs stay due and are served first on the next tick.
 /// - mspt brake: while `host.mspt() > mspt_brake` the whole tick is skipped (`braked`); nothing
 ///   is lost and no catch-up burst follows, jobs simply resume with the normal budgets.
-/// - The host's `break_block_as_player` is expected to break WITHOUT damaging the tool and
-///   without extra exhaustion beyond vanilla; the engine charges the tool through `damage_tool`
-///   (1 per broken block, only when `durabilityDecrease` is on and the player is not in creative)
-///   and `hungerPerBlock` through `add_exhaustion`.
-/// - `hungerPerBlock` unit: exhaustion points added per veinmined block on top of vanilla's
-///   0.005 (4.0 exhaustion = one food/saturation point), clamped to `0..=40`, none in creative.
-/// - Merged drops: the host's `BlockDrop` handler feeds [`Engine::record_drops`] (or an
-///   [`EngineHandle`]); at the end of a job (also when stopped, or via [`Engine::cancel_flush`])
-///   one `spawn_item` per item kind (full count; the host splits by max stack size) and one
-///   `spawn_xp` happen at the source. Drops of an offline player are discarded.
+/// - Right before every break the block is re-validated through [`Host::check_target`] (still the
+///   planned block, loaded, near the player, player alive); a changed block is skipped.
+/// - Tool wear and hunger are VANILLA's: the host's `break_block_as_player` damages the tool the
+///   way a real dig does (once per block, Unbreaking rolled per block, none for items without
+///   durability, none in creative) and adds vanilla's exhaustion. `durabilityDecrease` off makes
+///   the host undo the tool damage. `hungerPerBlock` is EXTRA exhaustion on top of vanilla's
+///   (`add_exhaustion`, clamped to `0..=40`, none in creative).
+/// - After every break the main hand is checked: a tool that broke (empty hand) or changed stops
+///   the job at once, also inside a pass.
+/// - Merged drops: the host's `BlockDrop` handler feeds [`Engine::record_items`] (or an
+///   [`EngineHandle`]); at the end of a job (also when stopped or cancelled with
+///   [`Engine::cancel_flush`]) one `spawn_item` per item kind (full count; the host splits by max
+///   stack size) and one `spawn_xp` happen at the source. The host decides what to do when the
+///   source is not available any more.
 #[derive(Debug, Default)]
 pub struct Engine {
     pub config: EngineConfig,
@@ -315,7 +460,7 @@ impl Engine {
 
     /// [`Engine::start`] with the cooldown bypass decided by the caller. A bypassing start
     /// neither checks nor sets the cooldown. `vein` is de-duplicated, loses `source` and is
-    /// truncated to [`MAX_QUEUE`].
+    /// truncated to [`MAX_QUEUE`]. The tool is read from the host now.
     ///
     /// # Errors
     /// [`StartRefusal`]; nothing changes on an error.
@@ -328,6 +473,34 @@ impl Engine {
         settings: Settings,
         bypass_cooldown: bool,
     ) -> Result<(), StartRefusal> {
+        self.start_spec(
+            host,
+            StartSpec {
+                player,
+                source,
+                vein,
+                expect: Vec::new(),
+                settings,
+                bypass_cooldown,
+                tool_id: None,
+            },
+        )
+    }
+
+    /// The full start: see [`StartSpec`].
+    ///
+    /// # Errors
+    /// [`StartRefusal`]; nothing changes on an error.
+    pub fn start_spec(&mut self, host: &dyn Host, spec: StartSpec) -> Result<(), StartRefusal> {
+        let StartSpec {
+            player,
+            source,
+            vein,
+            expect,
+            settings,
+            bypass_cooldown,
+            tool_id,
+        } = spec;
         if self.is_guarded(player) {
             return Err(StartRefusal::Guarded);
         }
@@ -340,12 +513,16 @@ impl Engine {
         }
         let mut seen = std::collections::HashSet::with_capacity(vein.len().min(MAX_QUEUE));
         let mut queue = Vec::with_capacity(vein.len().min(MAX_QUEUE));
-        for pos in vein {
+        let mut expected = HashMap::new();
+        for (i, pos) in vein.into_iter().enumerate() {
             if queue.len() >= MAX_QUEUE {
                 break;
             }
             if pos != source && seen.insert(pos) {
                 queue.push(pos);
+                if let Some(id) = expect.get(i).filter(|id| !id.is_empty()) {
+                    expected.insert(pos, id.clone());
+                }
             }
         }
         if queue.is_empty() {
@@ -355,8 +532,10 @@ impl Engine {
             self.cooldowns
                 .insert(player, now.saturating_add(u64::from(settings.cooldown)));
         }
-        let tool_id =
-            norm_tool_id(&contained(Tool::default(), || host.held_tool(player)).id).to_owned();
+        let tool_id = match tool_id {
+            Some(id) => norm_tool_id(&id).to_owned(),
+            None => contained(String::new(), || host.held_id(player)),
+        };
         let mut bags = lock(&self.shared.bags);
         if settings.merge_item_drops {
             bags.insert(player, DropBag::default());
@@ -371,6 +550,7 @@ impl Engine {
                 player,
                 source,
                 queue,
+                expect: expected,
                 settings,
                 next_tick,
                 broken: 0,
@@ -382,8 +562,8 @@ impl Engine {
 
     /// Runs one pass: for every job due at `host.now_tick()` break up to
     /// `min(blocks_per_tick, HARD_CAP)` blocks (global cap `global_blocks_per_tick`), with the
-    /// guard set around each break, durability stop, hunger, merged drops and re-scheduling by
-    /// `settings.delay`. Skips everything while `host.mspt() > mspt_brake`.
+    /// guard set around each break, the tool and the target re-checked, hunger, merged drops and
+    /// re-scheduling by `settings.delay`. Skips everything while `host.mspt() > mspt_brake`.
     pub fn tick(&mut self, host: &dyn Host) -> TickReport {
         let mut report = TickReport::default();
         let now = host.now_tick();
@@ -431,12 +611,35 @@ impl Engine {
             let batch: Vec<Pos> = job.queue.drain(..take).collect();
             let creative =
                 contained(GameMode::Survival, || host.game_mode(player)) == GameMode::Creative;
+            let charge = job.settings.durability_decrease;
             let mut stop = None;
             for pos in batch {
                 global -= 1;
+                let expect = job.expect.get(&pos).map(String::as_str);
+                match contained(TargetCheck::Changed, || {
+                    host.check_target(player, pos, expect)
+                }) {
+                    TargetCheck::Ok => {}
+                    TargetCheck::Changed => {
+                        report.refused += 1;
+                        continue;
+                    }
+                    TargetCheck::Unloaded => {
+                        report.unloaded += 1;
+                        continue;
+                    }
+                    TargetCheck::TooFar => {
+                        stop = Some(StopReason::TooFar);
+                        break;
+                    }
+                    TargetCheck::Dead => {
+                        stop = Some(StopReason::Dead);
+                        break;
+                    }
+                }
                 self.shared.enter(player);
                 let outcome = contained(BreakOutcome::Refused, || {
-                    host.break_block_as_player(player, pos)
+                    host.break_block_as_player(player, pos, charge)
                 });
                 self.shared.leave(player);
                 match outcome {
@@ -450,15 +653,12 @@ impl Engine {
                             let amount = hunger.min(MAX_EXHAUSTION_PER_BLOCK) as f32;
                             contained((), || host.add_exhaustion(player, amount));
                         }
-                        if !creative
-                            && job.settings.durability_decrease
-                            && !job.tool_id.is_empty()
-                            && !contained(true, || host.damage_tool(player, 1))
-                        {
-                            stop = Some(StopReason::ToolBroken);
-                            break;
-                        }
                     }
+                }
+                // The vanilla break may have used the tool up: never go on with an empty hand.
+                if let Some(reason) = Self::tool_stop(host, &job) {
+                    stop = Some(reason);
+                    break;
                 }
             }
             if stop.is_some() {
@@ -474,16 +674,10 @@ impl Engine {
         report
     }
 
-    fn stop_reason(host: &dyn Host, job: &Job) -> Option<StopReason> {
-        let player = job.player;
-        if !contained(false, || host.is_online(player)) {
-            return Some(StopReason::Offline);
-        }
-        if contained(GameMode::Survival, || host.game_mode(player)) == GameMode::Spectator {
-            return Some(StopReason::Spectator);
-        }
-        let tool = contained(Tool::default(), || host.held_tool(player));
-        let now_id = norm_tool_id(&tool.id);
+    /// The stop reason when the main hand no longer holds the tool the job started with.
+    fn tool_stop(host: &dyn Host, job: &Job) -> Option<StopReason> {
+        let held = contained(job.tool_id.clone(), || host.held_id(job.player));
+        let now_id = norm_tool_id(&held);
         if now_id == job.tool_id {
             None
         } else if now_id.is_empty() {
@@ -491,6 +685,20 @@ impl Engine {
         } else {
             Some(StopReason::ToolChanged)
         }
+    }
+
+    fn stop_reason(host: &dyn Host, job: &Job) -> Option<StopReason> {
+        let player = job.player;
+        if !contained(false, || host.is_online(player)) {
+            return Some(StopReason::Offline);
+        }
+        if contained(false, || host.is_dead(player)) {
+            return Some(StopReason::Dead);
+        }
+        if contained(GameMode::Survival, || host.game_mode(player)) == GameMode::Spectator {
+            return Some(StopReason::Spectator);
+        }
+        Self::tool_stop(host, job)
     }
 
     fn end(
@@ -507,15 +715,13 @@ impl Engine {
         }
     }
 
-    /// Spawns and removes the merged drops of `player` at `source` (nothing for an offline player).
+    /// Spawns and removes the merged drops of `player` at `source`. The host decides where they
+    /// end up when the source (or the player) is not available any more.
     fn flush(&mut self, host: &dyn Host, player: PlayerId, source: Pos) {
         let bag = lock(&self.shared.bags).remove(&player);
         let Some(bag) = bag else { return };
-        if !contained(false, || host.is_online(player)) {
-            return;
-        }
-        for (item, count) in &bag.items {
-            contained((), || host.spawn_item(player, source, item, *count));
+        for item in &bag.items {
+            contained((), || host.spawn_item(player, source, item));
         }
         if bag.xp > 0 {
             contained((), || host.spawn_xp(player, source, bag.xp));
@@ -525,20 +731,27 @@ impl Engine {
     /// Adds the drops of one break to the bag of `player` (called from the `BlockDrop` handler
     /// while guarded and `mergeItemDrops`). Flushed at the end of the job. Ignored unless the
     /// player has a running job that merges drops; zero counts and empty ids are ignored.
-    pub fn record_drops(&mut self, player: PlayerId, items: &[(String, u32)], xp: u32) {
-        self.shared.record(player, items, xp);
+    /// Returns whether the drops were taken.
+    pub fn record_drops(&mut self, player: PlayerId, items: &[(String, u32)], xp: u32) -> bool {
+        self.handle().record_drops(player, items, xp)
     }
 
-    /// Drops a running job of `player` (quit, world change, game mode change, disable). Merged
-    /// drops collected so far are discarded; use [`Engine::cancel_flush`] to spawn them.
+    /// [`Engine::record_drops`] for items with components.
+    pub fn record_items(&mut self, player: PlayerId, items: &[DropItem], xp: u32) -> bool {
+        self.shared.record(player, items, xp)
+    }
+
+    /// Drops a running job of `player`; merged drops collected so far are DISCARDED. Only for a
+    /// job whose drops are no longer wanted; every real cancel path uses
+    /// [`Engine::cancel_flush`].
     pub fn cancel(&mut self, player: PlayerId) {
         self.jobs.remove(&player);
         lock(&self.shared.bags).remove(&player);
         lock(&self.shared.guards).remove(&player);
     }
 
-    /// Like [`Engine::cancel`] but spawns the merged drops collected so far at the source
-    /// (when the player is still online). Returns whether a job was cancelled.
+    /// Like [`Engine::cancel`] but spawns the merged drops collected so far at the source.
+    /// Returns whether a job was cancelled.
     pub fn cancel_flush(&mut self, host: &dyn Host, player: PlayerId) -> bool {
         let job = self.jobs.remove(&player);
         if let Some(job) = &job {
@@ -561,7 +774,7 @@ impl Engine {
         lock(&self.shared.guards).clear();
     }
 
-    /// Cancels every job and spawns the merged drops of the online players.
+    /// Cancels every job and spawns the merged drops.
     pub fn clear_flush(&mut self, host: &dyn Host) {
         let mut players: Vec<PlayerId> = self.jobs.keys().copied().collect();
         players.sort_unstable();
@@ -599,7 +812,6 @@ mod tests {
     #[derive(Clone, Debug, PartialEq)]
     enum Ev {
         Break(PlayerId, Pos),
-        Damage(PlayerId, u32),
         Exhaust(PlayerId, f32),
         Item(PlayerId, Pos, String, u32),
         Xp(PlayerId, Pos, u32),
@@ -613,9 +825,14 @@ mod tests {
         perms: HashSet<PlayerId>,
         tools: HashMap<PlayerId, Tool>,
         outcomes: HashMap<Pos, BreakOutcome>,
-        /// `damage_tool` returns false once this many calls happened.
-        damage_limit: Option<u32>,
-        damage_calls: u32,
+        /// The tool is used up (empty hand) once this many breaks happened.
+        break_tool_after: Option<u32>,
+        break_calls: u32,
+        /// The `charge_durability` flag of every break.
+        charges: Vec<bool>,
+        spawned: Vec<DropItem>,
+        targets: HashMap<Pos, TargetCheck>,
+        dead: HashSet<PlayerId>,
         log: Vec<Ev>,
         guard_seen: Vec<bool>,
         drop_per_break: Option<(String, u32, u32)>,
@@ -633,6 +850,7 @@ mod tests {
             damage: 0,
             max_damage: 250,
             marker_level: 0,
+            rules: None,
         }
     }
 
@@ -647,8 +865,12 @@ mod tests {
                     perms: HashSet::new(),
                     tools: HashMap::new(),
                     outcomes: HashMap::new(),
-                    damage_limit: None,
-                    damage_calls: 0,
+                    break_tool_after: None,
+                    break_calls: 0,
+                    charges: Vec::new(),
+                    spawned: Vec::new(),
+                    targets: HashMap::new(),
+                    dead: HashSet::new(),
                     log: Vec::new(),
                     guard_seen: Vec::new(),
                     drop_per_break: None,
@@ -713,13 +935,29 @@ mod tests {
         fn held_tool(&self, p: PlayerId) -> Tool {
             self.s.borrow().tools.get(&p).cloned().unwrap_or_else(pick)
         }
-        fn break_block_as_player(&self, p: PlayerId, pos: Pos) -> BreakOutcome {
+        fn is_dead(&self, p: PlayerId) -> bool {
+            self.s.borrow().dead.contains(&p)
+        }
+        fn check_target(&self, _p: PlayerId, pos: Pos, _expect: Option<&str>) -> TargetCheck {
+            self.s
+                .borrow()
+                .targets
+                .get(&pos)
+                .copied()
+                .unwrap_or(TargetCheck::Ok)
+        }
+        fn break_block_as_player(&self, p: PlayerId, pos: Pos, charge: bool) -> BreakOutcome {
             let guarded = self.handle.is_guarded(p);
             let (drop, panic_now) = {
                 let mut s = self.s.borrow_mut();
                 s.guard_seen.push(guarded);
                 if !s.panic_on_break {
                     s.log.push(Ev::Break(p, pos));
+                    s.charges.push(charge);
+                    s.break_calls += 1;
+                    if s.break_tool_after.is_some_and(|n| s.break_calls >= n) {
+                        s.tools.insert(p, Tool::default());
+                    }
                 }
                 (s.drop_per_break.clone(), s.panic_on_break)
             };
@@ -740,20 +978,13 @@ mod tests {
             }
             outcome
         }
-        fn damage_tool(&self, p: PlayerId, amount: u32) -> bool {
-            let mut s = self.s.borrow_mut();
-            s.log.push(Ev::Damage(p, amount));
-            s.damage_calls += 1;
-            s.damage_limit.is_none_or(|l| s.damage_calls < l)
-        }
         fn add_exhaustion(&self, p: PlayerId, amount: f32) {
             self.s.borrow_mut().log.push(Ev::Exhaust(p, amount));
         }
-        fn spawn_item(&self, p: PlayerId, pos: Pos, item: &str, count: u32) {
-            self.s
-                .borrow_mut()
-                .log
-                .push(Ev::Item(p, pos, item.into(), count));
+        fn spawn_item(&self, p: PlayerId, pos: Pos, item: &DropItem) {
+            let mut s = self.s.borrow_mut();
+            s.log.push(Ev::Item(p, pos, item.id.clone(), item.count));
+            s.spawned.push(item.clone());
         }
         fn spawn_xp(&self, p: PlayerId, pos: Pos, amount: u32) {
             self.s.borrow_mut().log.push(Ev::Xp(p, pos, amount));
@@ -1323,13 +1554,13 @@ mod tests {
         go(&mut e, &f, P1, 4, st());
         drain(&mut e, &f);
         assert_eq!(f.count_breaks(), 4);
-        assert_eq!(f.count(|e| matches!(e, Ev::Damage(..))), 0);
+        assert!(f.s.borrow().charges.iter().all(|c| *c));
     }
 
     #[test]
     fn tool_breaking_mid_pass_ends_job() {
         let (mut e, f) = setup(8, 256);
-        f.s.borrow_mut().damage_limit = Some(3);
+        f.s.borrow_mut().break_tool_after = Some(3);
         go(&mut e, &f, P1, 10, st());
         f.advance();
         let r = e.tick(&f);
@@ -1342,7 +1573,7 @@ mod tests {
     #[test]
     fn stopped_job_does_not_break_more_later() {
         let (mut e, f) = setup(8, 256);
-        f.s.borrow_mut().damage_limit = Some(2);
+        f.s.borrow_mut().break_tool_after = Some(2);
         go(&mut e, &f, P1, 10, st());
         drain(&mut e, &f);
         assert_eq!(f.count_breaks(), 2);
@@ -1355,7 +1586,7 @@ mod tests {
         let (mut e, f) = setup(8, 256);
         go(&mut e, &f, P1, 5, st());
         drain(&mut e, &f);
-        assert_eq!(f.count(|e| *e == Ev::Damage(P1, 1)), 5);
+        assert_eq!(f.s.borrow().charges, vec![true; 5]);
     }
 
     #[test]
@@ -1367,7 +1598,7 @@ mod tests {
         };
         go(&mut e, &f, P1, 5, s);
         drain(&mut e, &f);
-        assert_eq!(f.count(|e| matches!(e, Ev::Damage(..))), 0);
+        assert_eq!(f.s.borrow().charges, vec![false; 5]);
     }
 
     #[test]
@@ -1381,10 +1612,7 @@ mod tests {
         go(&mut e, &f, P1, 5, s);
         drain(&mut e, &f);
         assert_eq!(f.count_breaks(), 5);
-        assert_eq!(
-            f.count(|e| matches!(e, Ev::Damage(..) | Ev::Exhaust(..))),
-            0
-        );
+        assert_eq!(f.count(|e| matches!(e, Ev::Exhaust(..))), 0);
     }
 
     #[test]
@@ -1404,7 +1632,7 @@ mod tests {
         f.advance();
         let r = e.tick(&f);
         assert_eq!((r.broken, r.refused, r.unloaded), (2, 1, 1));
-        assert_eq!(f.count(|e| matches!(e, Ev::Damage(..))), 2);
+        assert_eq!(f.s.borrow().charges.len(), 4);
         assert_eq!(f.count(|e| matches!(e, Ev::Exhaust(..))), 2);
     }
 
@@ -1567,7 +1795,19 @@ mod tests {
         let items: Vec<(String, u32)> = (0..MAX_BAG_KINDS + 100)
             .map(|i| (format!("i{i}"), 1))
             .collect();
-        e.record_drops(P1, &items, 0);
+        // A drop that would not fit is refused as a whole (it then falls at the block).
+        assert!(!e.record_drops(P1, &items, 0));
+        drain(&mut e, &f);
+        assert!(spawned(&f).is_empty());
+        let (mut e, f) = setup(8, 256);
+        go(&mut e, &f, P1, 1, merge());
+        let items: Vec<(String, u32)> = (0..MAX_BAG_KINDS).map(|i| (format!("i{i}"), 1)).collect();
+        assert!(e.record_drops(P1, &items, 0));
+        assert!(!e.record_drops(P1, &[("extra".into(), 1)], 0));
+        assert!(
+            e.record_drops(P1, &[("i3".into(), 4)], 0),
+            "a known kind still fits"
+        );
         drain(&mut e, &f);
         assert_eq!(spawned(&f).len(), MAX_BAG_KINDS);
     }
@@ -1575,7 +1815,7 @@ mod tests {
     #[test]
     fn drops_flush_when_job_stopped_by_tool_break() {
         let (mut e, f) = setup(8, 256);
-        f.s.borrow_mut().damage_limit = Some(2);
+        f.s.borrow_mut().break_tool_after = Some(2);
         f.s.borrow_mut().drop_per_break = Some(("x".into(), 1, 0));
         go(&mut e, &f, P1, 10, merge());
         drain(&mut e, &f);
@@ -1583,7 +1823,7 @@ mod tests {
     }
 
     #[test]
-    fn drops_flush_when_spectator_but_not_when_offline() {
+    fn drops_flush_when_spectator_and_when_offline() {
         let (mut e, f) = setup(8, 256);
         go(&mut e, &f, P1, 10, merge());
         e.record_drops(P1, &[("x".into(), 3)], 0);
@@ -1596,7 +1836,8 @@ mod tests {
         e.record_drops(P1, &[("x".into(), 3)], 0);
         f.s.borrow_mut().offline.insert(P1);
         drain(&mut e, &f);
-        assert!(spawned(&f).is_empty());
+        // The host decides where drops of a player who left go; the engine never discards them.
+        assert_eq!(spawned(&f), vec![Ev::Item(P1, SRC, "x".into(), 3)]);
     }
 
     #[test]
@@ -1622,13 +1863,16 @@ mod tests {
     }
 
     #[test]
-    fn cancel_flush_offline_discards() {
+    fn cancel_flush_offline_still_hands_the_drops_to_the_host() {
         let (mut e, f) = setup(8, 256);
         go(&mut e, &f, P1, 10, merge());
         e.record_drops(P1, &[("x".into(), 3)], 2);
         f.s.borrow_mut().offline.insert(P1);
         assert!(e.cancel_flush(&f, P1));
-        assert!(spawned(&f).is_empty());
+        assert_eq!(
+            spawned(&f),
+            vec![Ev::Item(P1, SRC, "x".into(), 3), Ev::Xp(P1, SRC, 2)]
+        );
     }
 
     #[test]
@@ -1779,7 +2023,7 @@ mod tests {
         let (mut e, f) = setup(8, 256);
         go(&mut e, &f, P1, 2, st());
         drain(&mut e, &f);
-        assert_eq!(f.count(|e| matches!(e, Ev::Damage(..))), 2);
+        assert_eq!(f.s.borrow().charges, vec![true; 2]);
     }
 
     #[test]

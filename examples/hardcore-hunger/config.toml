@@ -1,0 +1,17 @@
+# soulshale-veinminer plugin config (examples/hardcore-hunger).
+language = "auto"
+
+[engine]
+blocks_per_tick = 4
+global_blocks_per_tick = 128
+mspt_brake = 35.0
+
+[preview]
+enabled = true
+interval_ticks = 5
+max_blocks = 32
+highlight_block = "minecraft:glass"
+
+[enchant]
+data_key = "soulshale_veinminer:level"
+lore = true

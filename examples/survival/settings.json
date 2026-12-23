@@ -1,0 +1,24 @@
+{
+  "settings": {
+    "mustSneak": "on",
+    "cooldown": 20,
+    "delay": 1,
+    "maxChain": 64,
+    "needCorrectTool": true,
+    "searchRadius": 1,
+    "permissionRestricted": false,
+    "mergeItemDrops": true,
+    "autoUpdate": true,
+    "durabilityDecrease": true,
+    "miningSpeedModifier": 0.0,
+    "hungerPerBlock": 0.0,
+    "separateGroupMining": false,
+    "minEnchantLevel": 0,
+    "metrics": false
+  },
+  "blocks": [],
+  "enabled": true,
+  "enchantMaxLevel": 3,
+  "clientOverrides": {},
+  "allowClientGroups": false
+}

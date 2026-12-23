@@ -4,14 +4,12 @@
 //! SDK-free helpers (id normalisation, component parsing, stack splitting, caches) sit at the top
 //! and are unit tested; the adapters below them are thin.
 //!
-//! `break_block_as_player` is made NEUTRAL: the SDK's `BREAK_AS_PLAYER` runs the vanilla destroy
-//! path (tool damage, 0.005 exhaustion), but the engine charges durability (`damage_tool`) and
-//! hunger (`add_exhaustion`) itself, once per block. So the host snapshots the held item's damage
-//! and the player's exhaustion, saturation and food before the break and restores them after
-//! (`plan_restore`, skipped for creative or when nothing changed). If the tool broke during the
-//! break the item is gone, nothing is restored and the engine sees the tool missing and stops.
-//! UNVERIFIED LIVE: if durability or hunger looks doubled (or zero), look at
-//! `SdkHost::{snapshot, break_block_as_player}`.
+//! `break_block_as_player` is the SDK's `BREAK_AS_PLAYER`, which runs the vanilla destroy path:
+//! tool damage (Unbreaking rolled per block, none for items without durability, none in
+//! creative) and vanilla's 0.005 exhaustion. Both are KEPT, so a veinmined block costs what a
+//! dug block costs. The only thing the host undoes is the tool damage when `durabilityDecrease`
+//! is off (`plan_restore`); hunger is never restored. `hungerPerBlock` is extra exhaustion the
+//! engine adds on top.
 //!
 //! Threading: [`SdkRegistry`] only uses `[global]` calls and works on any thread. [`SdkWorld`]
 //! and [`SdkHost`] hold the [`Ctx`] of the running callback; they can only touch what that
@@ -23,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use soulshale_plugin::abi::block_state;
+use soulshale_plugin::abi::data::block_state_flag;
 use soulshale_plugin::abi::players::player_flag;
 use soulshale_plugin::prelude::*;
 use soulshale_plugin::{
@@ -30,7 +29,7 @@ use soulshale_plugin::{
 };
 
 use crate::enchant;
-use crate::engine::{BreakOutcome, GameMode, Host, PlayerId, Tool};
+use crate::engine::{BreakOutcome, DropItem, GameMode, Host, PlayerId, TargetCheck, Tool};
 use crate::registry::Registry;
 use crate::vein::{Pos, World as VeinWorld};
 
@@ -120,6 +119,7 @@ pub fn tool_from_parts(
         damage,
         max_damage,
         marker_level,
+        rules: None,
     }
 }
 
@@ -140,22 +140,27 @@ pub fn split_stacks(count: u32, max_stack: u32) -> Vec<u32> {
 /// Vanilla's experience orb sizes, largest first (`ExperienceOrb.getExperienceValue`).
 const ORB_SIZES: [u32; 11] = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3, 1];
 
-/// Splits `amount` experience into orbs the way Vanilla does (greedy by the orb sizes). The sum
-/// of the result is `amount`; very large amounts are capped to 64 orbs by merging the rest into
-/// the last orb so a hostile value cannot spawn thousands of entities.
+/// Most orbs one flush spawns, and the largest value one orb holds (the orb's value is a short).
+const MAX_ORBS: usize = 256;
+const MAX_ORB_VALUE: u32 = 32_767;
+
+/// Splits `amount` experience into orbs the way Vanilla does (greedy by the orb sizes, at most 63
+/// of them), then into orbs of at most 32767 each. At most 256 orbs are made so a hostile value
+/// cannot spawn thousands of entities; xp beyond that (about 6 million) is not paid out. The sum
+/// of the result is `amount` below that cap.
 #[must_use]
 pub fn split_xp(amount: u32) -> Vec<u32> {
-    const MAX_ORBS: usize = 64;
     let mut left = amount;
     let mut out: Vec<u32> = Vec::new();
-    while left > 0 {
-        if out.len() == MAX_ORBS - 1 {
-            out.push(left);
-            break;
-        }
+    while left > 0 && out.len() < 63 {
         let size = ORB_SIZES.iter().copied().find(|s| *s <= left).unwrap_or(1);
         out.push(size);
         left -= size;
+    }
+    while left > 0 && out.len() < MAX_ORBS {
+        let chunk = left.min(MAX_ORB_VALUE);
+        out.push(chunk);
+        left -= chunk;
     }
     out
 }
@@ -171,10 +176,16 @@ pub fn item_entity_nbt(id: &str, count: u32) -> Option<String> {
     Some(format!("{{Item:{{id:\"{id}\",count:{count}}}}}"))
 }
 
+/// SNBT for an item entity from the SNBT of a whole stack (`{id:"...",count:3,components:{...}}`).
+#[must_use]
+pub fn item_entity_nbt_from_stack(stack_snbt: &str) -> String {
+    format!("{{Item:{stack_snbt}}}")
+}
+
 /// SNBT for an experience orb: `{Value:7s}` (the orb's value is a short).
 #[must_use]
 pub fn xp_orb_nbt(value: u32) -> String {
-    format!("{{Value:{}s}}", value.min(i16::MAX as u32))
+    format!("{{Value:{}s}}", value.min(MAX_ORB_VALUE))
 }
 
 /// The exhaustion after adding `add` to `current`, kept in the game's range `0..=40`; NaN and
@@ -286,26 +297,19 @@ impl SneakCache {
     }
 }
 
-/// What `break_as_player` may have changed and the engine wants neutral (it charges durability
-/// and hunger itself, once per block).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The held item's facts before a break (needed to undo the tool damage).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     /// A stack was in the main hand.
     pub item_present: bool,
     /// The `minecraft:damage` component; `None` = absent (counts as 0).
     pub damage: Option<u32>,
-    pub exhaustion: f64,
-    pub saturation: f64,
-    pub food: i64,
 }
 
 /// What to put back after a break.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RestorePlan {
     pub damage: Option<u32>,
-    pub exhaustion: Option<f64>,
-    pub saturation: Option<f64>,
-    pub food: Option<i64>,
 }
 
 impl RestorePlan {
@@ -315,28 +319,30 @@ impl RestorePlan {
     }
 }
 
-/// Decides what to restore. `after` is `None` when the player could not be read. Creative
-/// players pay nothing in vanilla, so nothing is touched. If the item is gone after the break
-/// (the tool broke) there is no damage to restore; the engine then sees the tool missing and
-/// stops. Works the same for a failed break (a failure changes nothing, so the plan is empty).
+/// Decides what to restore. Vanilla's tool damage stays when `charge_durability` is true and in
+/// creative nothing is touched. With `charge_durability` false the damage the break caused is
+/// put back. `after` is `None` when the player could not be read. If the item is gone after the
+/// break (the tool broke) there is nothing to restore. Exhaustion, saturation and food are never
+/// restored: vanilla's own cost of a break stays.
 #[must_use]
-pub fn plan_restore(before: &Snapshot, after: Option<&Snapshot>, creative: bool) -> RestorePlan {
+pub fn plan_restore(
+    before: &Snapshot,
+    after: Option<&Snapshot>,
+    creative: bool,
+    charge_durability: bool,
+) -> RestorePlan {
     let Some(after) = after else {
         return RestorePlan::default();
     };
-    if creative {
+    if creative || charge_durability {
         return RestorePlan::default();
     }
-    let differs = |a: f64, b: f64| (a - b).abs() > 1e-6;
     let b_damage = before.damage.unwrap_or(0);
     RestorePlan {
         damage: (before.item_present
             && after.item_present
             && after.damage.unwrap_or(0) != b_damage)
             .then_some(b_damage),
-        exhaustion: differs(before.exhaustion, after.exhaustion).then_some(before.exhaustion),
-        saturation: differs(before.saturation, after.saturation).then_some(before.saturation),
-        food: (before.food != after.food).then_some(before.food),
     }
 }
 
@@ -377,6 +383,8 @@ struct RegistryCaches {
     item_ids: SetCache,
     block_tags: SetCache,
     item_tags: SetCache,
+    /// Whether a block drops only with the correct tool, by block id.
+    requires_tool: Mutex<HashMap<String, bool>>,
 }
 
 /// Registry adapter: id membership and tag sets are fetched once and cached; call
@@ -398,6 +406,11 @@ impl SdkRegistry {
         self.caches.item_ids.clear();
         self.caches.block_tags.clear();
         self.caches.item_tags.clear();
+        self.caches
+            .requires_tool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     fn ids(cache: &SetCache, registry: &str) -> Arc<HashSet<String>> {
@@ -434,6 +447,28 @@ impl Registry for SdkRegistry {
     }
     fn item_tags(&self) -> Vec<String> {
         registry_tags(ITEM_REGISTRY).unwrap_or_default()
+    }
+    fn block_requires_tool(&self, block: &str) -> bool {
+        let id = normalize_id(block);
+        if let Some(hit) = self
+            .caches
+            .requires_tool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+        {
+            return *hit;
+        }
+        let requires = Key::of(&id)
+            .and_then(soulshale_plugin::block_type)
+            .and_then(|info| soulshale_plugin::raw::data::block_state_info(info.default_state))
+            .is_ok_and(|info| info.flags & block_state_flag::REQUIRES_TOOL != 0);
+        self.caches
+            .requires_tool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, requires);
+        requires
     }
 }
 
@@ -525,12 +560,203 @@ const MAIN_HAND: &str = "weapon.mainhand";
 pub struct SdkHost<'a> {
     ctx: &'a Ctx<'a>,
     sneak: SneakCache,
+    names: BlockNames,
+}
+
+/// Farthest a planned block may be from the player when it is broken (blocks).
+pub const MAX_BREAK_DISTANCE: f64 = 128.0;
+
+/// Whether a block at `pos` is within [`MAX_BREAK_DISTANCE`] of the feet position `from`.
+#[must_use]
+pub fn within_break_distance(from: (f64, f64, f64), pos: Pos) -> bool {
+    let (cx, cy, cz) = block_center(pos);
+    let (dx, dy, dz) = (from.0 - cx, from.1 - cy, from.2 - cz);
+    let d2 = dx * dx + dy * dy + dz * dz;
+    d2.is_finite() && d2 <= MAX_BREAK_DISTANCE * MAX_BREAK_DISTANCE
+}
+
+/// What became of a delivered item or experience.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// Spawned at the source block.
+    AtSource,
+    /// Given to the player's inventory (the source was not loaded or not in reach).
+    ToPlayer,
+    /// Spawned at the player (the inventory refused or the source was not loaded).
+    AtPlayer,
+    /// Nothing worked (the player is gone and the source is not loaded).
+    Lost,
+}
+
+/// Whether two handles name the same world.
+#[must_use]
+pub fn same_world(a: WorldHandle, b: WorldHandle) -> bool {
+    a.index == b.index && a.generation == b.generation
+}
+
+fn spawn_in(ctx: &Ctx<'_>, world: WorldHandle, at: (f64, f64, f64), kind: &str, nbt: &str) -> bool {
+    let Ok(kind) = Key::of(kind) else {
+        return false;
+    };
+    ctx.world(world)
+        .spawn(
+            kind,
+            Vec3 {
+                x: at.0,
+                y: at.1,
+                z: at.2,
+            },
+            0.0,
+            0.0,
+            nbt,
+        )
+        .is_ok()
+}
+
+fn chunk_loaded(ctx: &Ctx<'_>, world: WorldHandle, pos: Pos) -> bool {
+    ctx.world(world)
+        .is_chunk_loaded(pos.x >> 4, pos.z >> 4)
+        .unwrap_or(false)
+}
+
+/// The position of the feet of `player`, when readable by this context.
+fn feet_of(ctx: &Ctx<'_>, player: Uuid) -> Option<(f64, f64, f64)> {
+    ctx.player(player)
+        .state()
+        .ok()
+        .map(|s| (s.pos.x, s.pos.y, s.pos.z))
+}
+
+/// Delivers `item` for `player`: at the source block when `world` is known and the chunk there is
+/// loaded, otherwise into the player's inventory (which drops what does not fit), otherwise at
+/// the player. Never loses an item while the player or the source is reachable.
+pub fn deliver_item(
+    ctx: &Ctx<'_>,
+    world: Option<WorldHandle>,
+    player: Uuid,
+    pos: Pos,
+    item: &DropItem,
+) -> Delivery {
+    let id = normalize_id(&item.id);
+    let Ok(kind) = Key::of(&id) else {
+        return Delivery::Lost;
+    };
+    let default_max = item_type(kind).map_or(64, |t| t.max_stack_size.max(1));
+    let template = item
+        .snbt
+        .as_deref()
+        .and_then(|snbt| ItemStack::from_snbt(snbt).ok());
+    let max_stack = template
+        .as_ref()
+        .and_then(|t| t.component("minecraft:max_stack_size").ok())
+        .and_then(|c| parse_int_component(&c))
+        .filter(|n| *n >= 1)
+        .unwrap_or(default_max);
+    let source_ok = world.is_some_and(|w| chunk_loaded(ctx, w, pos));
+    let mut best = Delivery::AtSource;
+    for count in split_stacks(item.count, max_stack) {
+        let stack_snbt = stack_snbt_of(&id, count, template.as_ref());
+        let spawned_at_source = source_ok
+            && world.is_some_and(|w| {
+                spawn_in(
+                    ctx,
+                    w,
+                    block_center(pos),
+                    "minecraft:item",
+                    &item_entity_nbt_from_stack(&stack_snbt),
+                )
+            });
+        if spawned_at_source {
+            continue;
+        }
+        let given = ItemStack::from_snbt(&stack_snbt)
+            .or_else(|_| ItemStack::new(kind, count))
+            .and_then(|stack| ctx.player(player).give(&stack))
+            .is_ok();
+        if given {
+            best = Delivery::ToPlayer;
+            continue;
+        }
+        let dropped = Player::new(player).info().ok().is_some_and(|info| {
+            feet_of(ctx, player).is_some_and(|at| {
+                spawn_in(
+                    ctx,
+                    info.world,
+                    at,
+                    "minecraft:item",
+                    &item_entity_nbt_from_stack(&stack_snbt),
+                )
+            })
+        });
+        if dropped {
+            best = Delivery::AtPlayer;
+        } else {
+            return Delivery::Lost;
+        }
+    }
+    best
+}
+
+/// The SNBT of a stack of `count` items: the template's components when there are any, a plain
+/// `{id,count}` otherwise.
+fn stack_snbt_of(id: &str, count: u32, template: Option<&ItemStack>) -> String {
+    if let Some(t) = template
+        && t.set_count(count).is_ok()
+        && let Ok(snbt) = t.to_snbt()
+    {
+        return snbt;
+    }
+    format!("{{id:\"{id}\",count:{count}}}")
+}
+
+/// Delivers experience for `player`: orbs at the source when it is loaded, otherwise at the
+/// player.
+pub fn deliver_xp(
+    ctx: &Ctx<'_>,
+    world: Option<WorldHandle>,
+    player: Uuid,
+    pos: Pos,
+    amount: u32,
+) -> Delivery {
+    let source_ok = world.is_some_and(|w| chunk_loaded(ctx, w, pos));
+    let mut best = Delivery::AtSource;
+    for orb in split_xp(amount) {
+        let nbt = xp_orb_nbt(orb);
+        if source_ok
+            && world.is_some_and(|w| {
+                spawn_in(ctx, w, block_center(pos), "minecraft:experience_orb", &nbt)
+            })
+        {
+            continue;
+        }
+        let at_player = Player::new(player).info().ok().is_some_and(|info| {
+            feet_of(ctx, player)
+                .is_some_and(|at| spawn_in(ctx, info.world, at, "minecraft:experience_orb", &nbt))
+        });
+        if at_player {
+            best = Delivery::AtPlayer;
+        } else {
+            return Delivery::Lost;
+        }
+    }
+    best
 }
 
 impl<'a> SdkHost<'a> {
     #[must_use]
     pub fn new(ctx: &'a Ctx<'a>, sneak: SneakCache) -> Self {
-        Self { ctx, sneak }
+        Self {
+            ctx,
+            sneak,
+            names: BlockNames::default(),
+        }
+    }
+
+    /// Shares the block-name cache of the plugin (used by [`Host::check_target`]).
+    #[must_use]
+    pub fn with_names(mut self, names: BlockNames) -> Self {
+        self.names = names;
+        self
     }
 
     fn world_of(&self, player: PlayerId) -> Option<WorldHandle> {
@@ -544,29 +770,26 @@ impl<'a> SdkHost<'a> {
             .map(|i| game_mode_from_raw(i.game_mode))
     }
 
-    /// The facts `break_as_player` may change; `None` when the player cannot be read.
+    /// The held item's damage; `None` when the player cannot be read.
     fn snapshot(&self, player: PlayerId) -> Option<Snapshot> {
         let p = self.ctx.player(uuid_of(player));
-        let stack = p.slot(MAIN_HAND).ok();
-        let item_present = stack.as_ref().is_some_and(|s| !s.is_empty());
-        let damage = stack
-            .as_ref()
-            .filter(|_| item_present)
-            .and_then(|s| s.component("minecraft:damage").ok())
-            .and_then(|c| parse_int_component(&c));
+        let stack = p.slot(MAIN_HAND).ok()?;
+        let item_present = !stack.is_empty();
+        let damage = if item_present {
+            stack
+                .component("minecraft:damage")
+                .ok()
+                .and_then(|c| parse_int_component(&c))
+        } else {
+            None
+        };
         Some(Snapshot {
             item_present,
             damage,
-            exhaustion: p.exhaustion().ok()?,
-            saturation: p.saturation().ok()?,
-            food: p.food().ok()?,
         })
     }
 
     fn restore(&self, player: PlayerId, plan: &RestorePlan) {
-        if plan.is_empty() {
-            return;
-        }
         let p = self.ctx.player(uuid_of(player));
         if let Some(damage) = plan.damage
             && let Ok(stack) = p.slot(MAIN_HAND)
@@ -575,30 +798,6 @@ impl<'a> SdkHost<'a> {
             let _ = stack.set_component("minecraft:damage", &damage.to_string());
             let _ = p.set_slot(MAIN_HAND, &stack);
         }
-        if let Some(v) = plan.exhaustion {
-            let _ = p.set_exhaustion(v);
-        }
-        if let Some(v) = plan.saturation {
-            let _ = p.set_saturation(v);
-        }
-        if let Some(v) = plan.food {
-            let _ = p.set_food(v);
-        }
-    }
-
-    /// Spawns one entity at the centre of `pos` in the player's world.
-    fn spawn_at(&self, player: PlayerId, pos: Pos, kind: &str, nbt: &str) {
-        let Some(world) = self.world_of(player) else {
-            return;
-        };
-        let Ok(kind) = Key::of(kind) else {
-            return;
-        };
-        let (x, y, z) = block_center(pos);
-        let _ = self
-            .ctx
-            .world(world)
-            .spawn(kind, Vec3 { x, y, z }, 0.0, 0.0, nbt);
     }
 }
 
@@ -652,16 +851,81 @@ impl Host for SdkHost<'_> {
         let damage = stack.component("minecraft:damage").ok();
         let max_damage = stack.component("minecraft:max_damage").ok();
         let marker = enchant::read_marker(&stack);
-        tool_from_parts(
+        let mut tool = tool_from_parts(
             &id,
             damage.as_deref(),
             max_damage.as_deref(),
             default_max,
             marker,
-        )
+        );
+        tool.rules = stack
+            .component("minecraft:tool")
+            .ok()
+            .filter(|c| !c.trim().is_empty());
+        tool
     }
 
-    fn break_block_as_player(&self, player: PlayerId, pos: Pos) -> BreakOutcome {
+    fn held_id(&self, player: PlayerId) -> String {
+        let Ok(stack) = self.ctx.player(uuid_of(player)).slot(MAIN_HAND) else {
+            return String::new();
+        };
+        if stack.is_empty() {
+            return String::new();
+        }
+        stack
+            .kind()
+            .and_then(Key::name)
+            .map(|n| normalize_id(&n))
+            .map(|n| {
+                if n == "minecraft:air" {
+                    String::new()
+                } else {
+                    n
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    fn is_dead(&self, player: PlayerId) -> bool {
+        self.ctx
+            .entity(uuid_of(player))
+            .get(abi::entities::prop::HEALTH)
+            .ok()
+            .and_then(|v| v.as_f64())
+            .is_some_and(|health| health <= 0.0)
+    }
+
+    fn check_target(&self, player: PlayerId, pos: Pos, expect: Option<&str>) -> TargetCheck {
+        if self.is_dead(player) {
+            return TargetCheck::Dead;
+        }
+        let Some(world) = self.world_of(player) else {
+            return TargetCheck::Changed;
+        };
+        let near =
+            feet_of(self.ctx, uuid_of(player)).is_none_or(|at| within_break_distance(at, pos));
+        if !near {
+            return TargetCheck::TooFar;
+        }
+        match self.ctx.world(world).block(block_pos(pos)) {
+            Ok(state) if state.0 == block_state::NONE => TargetCheck::Unloaded,
+            Ok(state) => match expect {
+                Some(want) => match self.names.name(state) {
+                    Some(have) if normalize_id(&have) == normalize_id(want) => TargetCheck::Ok,
+                    _ => TargetCheck::Changed,
+                },
+                None => TargetCheck::Ok,
+            },
+            Err(_) => TargetCheck::Unloaded,
+        }
+    }
+
+    fn break_block_as_player(
+        &self,
+        player: PlayerId,
+        pos: Pos,
+        charge_durability: bool,
+    ) -> BreakOutcome {
         let Some(world) = self.world_of(player) else {
             return BreakOutcome::Refused;
         };
@@ -673,41 +937,23 @@ impl Host for SdkHost<'_> {
             Err(_) => return BreakOutcome::Unloaded,
         }
         let creative = self.mode_of(player) == Some(GameMode::Creative);
-        let before = self.snapshot(player);
+        let before = if charge_durability || creative {
+            None
+        } else {
+            self.snapshot(player)
+        };
         let action = BlockAction::break_as_player().target(uuid_of(player));
         let outcome = match w.block_entity_at(at).act(&action) {
             Ok(value) if value.as_bool() == Some(true) => BreakOutcome::Broken,
             _ => BreakOutcome::Refused,
         };
         if let Some(before) = before {
-            let plan = plan_restore(&before, self.snapshot(player).as_ref(), creative);
-            self.restore(player, &plan);
+            let plan = plan_restore(&before, self.snapshot(player).as_ref(), creative, false);
+            if !plan.is_empty() {
+                self.restore(player, &plan);
+            }
         }
         outcome
-    }
-
-    fn damage_tool(&self, player: PlayerId, amount: u32) -> bool {
-        if amount == 0 {
-            return true;
-        }
-        let creative = self.mode_of(player) == Some(GameMode::Creative);
-        let p = self.ctx.player(uuid_of(player));
-        let Ok(stack) = p.slot(MAIN_HAND) else {
-            return true;
-        };
-        if stack.is_empty() {
-            return true;
-        }
-        let amount = i32::try_from(amount).unwrap_or(i32::MAX);
-        let Ok(damaged) =
-            soulshale_plugin::raw::items::damage_item(stack.handle(), amount, creative)
-                .map(ItemStack::from_handle)
-        else {
-            return true;
-        };
-        let survived = !damaged.is_empty();
-        let _ = p.set_slot(MAIN_HAND, &damaged);
-        survived
     }
 
     fn add_exhaustion(&self, player: PlayerId, amount: f32) {
@@ -718,22 +964,14 @@ impl Host for SdkHost<'_> {
         let _ = p.set_exhaustion(exhaustion_after(current, amount));
     }
 
-    fn spawn_item(&self, player: PlayerId, pos: Pos, item: &str, count: u32) {
-        let id = normalize_id(item);
-        let max_stack = Key::of(&id)
-            .and_then(item_type)
-            .map_or(64, |t| t.max_stack_size.max(1));
-        for stack in split_stacks(count, max_stack) {
-            if let Some(nbt) = item_entity_nbt(&id, stack) {
-                self.spawn_at(player, pos, "minecraft:item", &nbt);
-            }
-        }
+    fn spawn_item(&self, player: PlayerId, pos: Pos, item: &DropItem) {
+        let world = self.world_of(player);
+        deliver_item(self.ctx, world, uuid_of(player), pos, item);
     }
 
     fn spawn_xp(&self, player: PlayerId, pos: Pos, amount: u32) {
-        for orb in split_xp(amount) {
-            self.spawn_at(player, pos, "minecraft:experience_orb", &xp_orb_nbt(orb));
-        }
+        let world = self.world_of(player);
+        deliver_xp(self.ctx, world, uuid_of(player), pos, amount);
     }
 }
 
@@ -814,7 +1052,8 @@ mod tests {
                 id: "minecraft:iron_pickaxe".into(),
                 damage: 12,
                 max_damage: 250,
-                marker_level: 2
+                marker_level: 2,
+                rules: None,
             }
         );
     }
@@ -880,15 +1119,8 @@ mod tests {
             let amount = (rng.next() % 2_000_000) as u32;
             let orbs = split_xp(amount);
             assert_eq!(orbs.iter().sum::<u32>(), amount);
-            assert!(orbs.len() <= 64);
+            assert!(orbs.len() <= 256);
         }
-        assert_eq!(
-            split_xp(u32::MAX)
-                .iter()
-                .map(|v| u64::from(*v))
-                .sum::<u64>(),
-            u64::from(u32::MAX)
-        );
     }
 
     #[test]
@@ -991,78 +1223,138 @@ mod tests {
         assert!(Arc::ptr_eq(&r.caches, &r2.caches));
     }
 
-    fn snap(item: bool, damage: Option<u32>, ex: f64, sat: f64, food: i64) -> Snapshot {
+    fn snap(item: bool, damage: Option<u32>) -> Snapshot {
         Snapshot {
             item_present: item,
             damage,
-            exhaustion: ex,
-            saturation: sat,
-            food,
         }
     }
 
     #[test]
-    fn restore_nothing_when_unchanged() {
-        let a = snap(true, Some(10), 1.0, 5.0, 20);
-        assert!(plan_restore(&a, Some(&a), false).is_empty());
+    fn vanilla_damage_stays_when_durability_is_charged() {
+        let b = snap(true, Some(10));
+        let a = snap(true, Some(11));
+        assert!(plan_restore(&b, Some(&a), false, true).is_empty());
     }
 
     #[test]
-    fn restore_damage_and_hunger() {
-        let b = snap(true, Some(10), 1.0, 5.0, 20);
-        let a = snap(true, Some(11), 1.005, 4.0, 19);
-        let p = plan_restore(&b, Some(&a), false);
-        assert_eq!(p.damage, Some(10));
-        assert_eq!(p.exhaustion, Some(1.0));
-        assert_eq!(p.saturation, Some(5.0));
-        assert_eq!(p.food, Some(20));
+    fn damage_is_put_back_when_durability_is_off() {
+        let b = snap(true, Some(10));
+        let a = snap(true, Some(11));
+        assert_eq!(plan_restore(&b, Some(&a), false, false).damage, Some(10));
     }
 
     #[test]
-    fn restore_ignores_float_noise() {
-        let b = snap(true, Some(1), 1.0, 5.0, 20);
-        let a = snap(true, Some(1), 1.0 + 1e-9, 5.0, 20);
-        assert!(plan_restore(&b, Some(&a), false).is_empty());
+    fn nothing_to_restore_when_unchanged() {
+        let a = snap(true, Some(10));
+        assert!(plan_restore(&a, Some(&a), false, false).is_empty());
     }
 
     #[test]
     fn creative_is_never_touched() {
-        let b = snap(true, Some(1), 1.0, 5.0, 20);
-        let a = snap(true, Some(9), 3.0, 1.0, 10);
-        assert!(plan_restore(&b, Some(&a), true).is_empty());
+        let b = snap(true, Some(1));
+        let a = snap(true, Some(9));
+        assert!(plan_restore(&b, Some(&a), true, false).is_empty());
     }
 
     #[test]
     fn empty_hand_has_no_damage_restore() {
-        let b = snap(false, None, 1.0, 5.0, 20);
-        let a = snap(false, None, 1.005, 5.0, 20);
-        let p = plan_restore(&b, Some(&a), false);
-        assert_eq!(p.damage, None);
-        assert_eq!(p.exhaustion, Some(1.0));
+        let b = snap(false, None);
+        let a = snap(false, None);
+        assert!(plan_restore(&b, Some(&a), false, false).is_empty());
     }
 
     #[test]
     fn absent_damage_counts_as_zero() {
-        let b = snap(true, None, 0.0, 5.0, 20);
-        let same = snap(true, Some(0), 0.0, 5.0, 20);
-        assert!(plan_restore(&b, Some(&same), false).is_empty());
-        let hurt = snap(true, Some(1), 0.0, 5.0, 20);
-        assert_eq!(plan_restore(&b, Some(&hurt), false).damage, Some(0));
+        let b = snap(true, None);
+        let same = snap(true, Some(0));
+        assert!(plan_restore(&b, Some(&same), false, false).is_empty());
+        let hurt = snap(true, Some(1));
+        assert_eq!(plan_restore(&b, Some(&hurt), false, false).damage, Some(0));
     }
 
     #[test]
     fn broken_tool_is_not_restored() {
-        let b = snap(true, Some(249), 1.0, 5.0, 20);
-        let a = snap(false, None, 1.005, 5.0, 20);
-        let p = plan_restore(&b, Some(&a), false);
-        assert_eq!(p.damage, None);
-        assert_eq!(p.exhaustion, Some(1.0));
+        let b = snap(true, Some(249));
+        let a = snap(false, None);
+        assert!(plan_restore(&b, Some(&a), false, false).is_empty());
     }
 
     #[test]
     fn failed_break_changes_nothing() {
-        let b = snap(true, Some(3), 1.0, 5.0, 20);
-        assert!(plan_restore(&b, Some(&b), false).is_empty());
-        assert!(plan_restore(&b, None, false).is_empty());
+        let b = snap(true, Some(3));
+        assert!(plan_restore(&b, Some(&b), false, false).is_empty());
+        assert!(plan_restore(&b, None, false, false).is_empty());
+    }
+
+    #[test]
+    fn xp_split_is_exact_below_the_cap_and_bounded_above() {
+        assert_eq!(split_xp(40_000).iter().sum::<u32>(), 40_000);
+        assert!(split_xp(40_000).iter().all(|o| *o <= 32_767));
+        // 63 greedy orbs, then at most 193 chunks.
+        let huge = split_xp(u32::MAX);
+        assert!(huge.len() <= 256);
+        assert!(huge.iter().all(|o| *o <= 32_767));
+    }
+
+    #[test]
+    fn xp_orbs_above_a_short_are_split_not_clamped() {
+        let orbs = split_xp(100_000);
+        assert_eq!(orbs.iter().sum::<u32>(), 100_000);
+        for orb in orbs {
+            assert!(xp_orb_nbt(orb).contains(&format!("{orb}s")));
+        }
+    }
+
+    #[test]
+    fn item_entity_from_a_full_stack_keeps_every_component() {
+        let stack = "{id:\"minecraft:shulker_box\",count:1,components:{\"minecraft:container\":[{slot:0,item:{id:\"minecraft:diamond\",count:3}}]}}";
+        let nbt = item_entity_nbt_from_stack(stack);
+        assert!(nbt.starts_with("{Item:{id:\"minecraft:shulker_box\""));
+        assert!(nbt.contains("minecraft:container"));
+        assert!(nbt.ends_with("}}"));
+    }
+
+    #[test]
+    fn break_distance_is_bounded() {
+        assert!(within_break_distance(
+            (0.0, 64.0, 0.0),
+            Pos::new(10, 64, 10)
+        ));
+        assert!(within_break_distance(
+            (0.0, 64.0, 0.0),
+            Pos::new(127, 64, 0)
+        ));
+        assert!(!within_break_distance(
+            (0.0, 64.0, 0.0),
+            Pos::new(200, 64, 0)
+        ));
+        assert!(!within_break_distance((0.0, 0.0, 0.0), Pos::new(0, 300, 0)));
+        assert!(!within_break_distance(
+            (f64::NAN, 0.0, 0.0),
+            Pos::new(0, 0, 0)
+        ));
+    }
+
+    #[test]
+    fn same_world_compares_index_and_generation() {
+        let a = WorldHandle {
+            index: 1,
+            generation: 2,
+        };
+        let b = WorldHandle {
+            index: 1,
+            generation: 3,
+        };
+        assert!(same_world(a, a));
+        assert!(!same_world(a, b));
+    }
+
+    #[test]
+    fn tool_from_parts_has_no_rules() {
+        assert_eq!(
+            tool_from_parts("minecraft:iron_pickaxe", None, None, 250, 0).rules,
+            None
+        );
     }
 }

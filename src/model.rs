@@ -17,6 +17,9 @@ pub const MAX_FLOAT_SETTING: f64 = 1_000_000.0;
 
 /// Largest `searchRadius`.
 pub const MAX_SEARCH_RADIUS: u32 = 5;
+/// Largest `delay` between two automated passes (ticks). A huge value would keep a job alive
+/// until the player logs out.
+pub const MAX_DELAY: u32 = 200;
 
 /// Largest `enchantMaxLevel`.
 pub const MAX_ENCHANT_LEVEL: u32 = 255;
@@ -85,7 +88,7 @@ impl Default for Settings {
             mining_speed_modifier: 0.0,
             hunger_per_block: 0.0,
             separate_group_mining: false,
-            min_enchant_level: 1,
+            min_enchant_level: 0,
             metrics: false,
         }
     }
@@ -222,6 +225,7 @@ fn parse_val(key: &'static str, text: &str) -> Result<Val, SettingError> {
             let n: u32 = t.parse().map_err(|_| bad(key, "number too large"))?;
             match key {
                 "delay" | "maxChain" if n < 1 => Err(bad(key, "must be at least 1")),
+                "delay" if n > MAX_DELAY => Err(bad(key, "must be at most 200")),
                 "searchRadius" if !(1..=MAX_SEARCH_RADIUS).contains(&n) => {
                     Err(bad(key, "must be between 1 and 5"))
                 }
@@ -260,7 +264,8 @@ fn parse_val(key: &'static str, text: &str) -> Result<Val, SettingError> {
 fn clamp_val(key: &str, v: Val) -> Val {
     match v {
         Val::Num(n) => match key {
-            "delay" | "maxChain" => Val::Num(n.max(1)),
+            "delay" => Val::Num(n.clamp(1, MAX_DELAY)),
+            "maxChain" => Val::Num(n.max(1)),
             "searchRadius" => Val::Num(n.clamp(1, MAX_SEARCH_RADIUS)),
             _ => v,
         },
@@ -1175,7 +1180,7 @@ mod tests {
             (20, 1, 100, 1)
         );
         assert!(s.need_correct_tool && s.durability_decrease && s.auto_update);
-        assert_eq!(s.min_enchant_level, 1);
+        assert_eq!(s.min_enchant_level, 0);
     }
 
     #[test]

@@ -1,0 +1,31 @@
+{
+  "groups": [
+    {
+      "name": "ores",
+      "blocks": [
+        "#minecraft:coal_ores",
+        "#minecraft:iron_ores",
+        "#minecraft:copper_ores",
+        "#minecraft:gold_ores",
+        "#minecraft:redstone_ores",
+        "#minecraft:lapis_ores",
+        "#minecraft:diamond_ores",
+        "#minecraft:emerald_ores",
+        "minecraft:nether_gold_ore",
+        "minecraft:nether_quartz_ore",
+        "minecraft:ancient_debris",
+        "minecraft:amethyst_block"
+      ],
+      "tools": ["#minecraft:pickaxes"],
+      "overrides": {},
+      "created": 1767225600
+    },
+    {
+      "name": "logs",
+      "blocks": ["#minecraft:logs"],
+      "tools": ["#minecraft:axes"],
+      "overrides": { "maxChain": 24, "hungerPerBlock": 0.1 },
+      "created": 1767225601
+    }
+  ]
+}

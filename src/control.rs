@@ -42,6 +42,37 @@ pub enum GroupList {
     Tools,
 }
 
+/// A request of the hidden `/veinminer debug` diagnostics (OP only). Positions are block
+/// coordinates `(x, y, z)`.
+#[derive(Clone, Debug)]
+pub enum DebugReq {
+    /// Break the block as the player (the real `BlockBreak` pipeline runs).
+    Break { player: Uuid, pos: (i32, i32, i32) },
+    /// Dry run: resolve the vein for the block and the held tool, break nothing.
+    Vein { player: Uuid, pos: (i32, i32, i32) },
+    /// Put an item in the main hand.
+    Hold {
+        player: Uuid,
+        item: String,
+        count: u32,
+    },
+    /// Print the per-player state.
+    State { player: Uuid },
+}
+
+impl DebugReq {
+    /// The player the request is about.
+    #[must_use]
+    pub fn player(&self) -> Uuid {
+        match self {
+            DebugReq::Break { player, .. }
+            | DebugReq::Vein { player, .. }
+            | DebugReq::Hold { player, .. }
+            | DebugReq::State { player } => *player,
+        }
+    }
+}
+
 pub trait Control: Send + Sync + 'static {
     fn reload(&self) -> Result<ReloadReport, Vec<String>>;
     fn info(&self) -> Info;
@@ -103,5 +134,11 @@ pub trait Control: Send + Sync + 'static {
     /// The language of the messages for one sender (`None` = console).
     fn language_for(&self, _player: Option<Uuid>) -> String {
         self.language()
+    }
+
+    /// Runs a diagnostics request. The result is reported to `sender` later (a player's chat or
+    /// the log); `Err` is an immediate refusal.
+    fn debug(&self, _req: DebugReq, _sender: Option<Uuid>) -> Result<(), String> {
+        Err("diagnostics are not available".to_owned())
     }
 }

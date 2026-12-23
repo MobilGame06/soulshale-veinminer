@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use super::*;
-use crate::control::{Info, ReloadReport};
+use crate::control::{DebugReq, Info, ReloadReport};
 use crate::lang::{Lang, template};
 use crate::model::{Group, Overrides};
 use crate::presets::Preset;
@@ -343,6 +343,15 @@ impl Control for Fake {
             } else {
                 Ok(Vec::new())
             }
+        })
+    }
+    fn debug(&self, req: DebugReq, sender: Option<Uuid>) -> Result<(), String> {
+        self.with(|s| {
+            if let Some(why) = s.fail.clone() {
+                return Err(why);
+            }
+            s.calls.push(format!("debug {req:?} {}", sender.is_some()));
+            Ok(())
         })
     }
     fn enchant_give(&self, player: Uuid, level: u32) -> Result<(), String> {
@@ -734,7 +743,7 @@ fn every_help_node_exists_and_the_action_list_is_complete() {
         );
         assert!(e.usage.starts_with("/veinminer"));
     }
-    assert_eq!(Action::ALL.len(), 29);
+    assert_eq!(Action::ALL.len(), 33);
     let distinct: BTreeSet<String> = Action::ALL.iter().map(|a| format!("{a:?}")).collect();
     assert_eq!(distinct.len(), Action::ALL.len());
 }
@@ -2135,6 +2144,11 @@ fn hostile_input_never_panics_and_replies_stay_small() {
                 vec![player()]
             },
             player_text: Some(junk(&mut rng, 6)),
+            x: [None, Some(-5), Some(i64::MAX)][rng.below(3)],
+            y: [None, Some(64), Some(i64::MIN)][rng.below(3)],
+            z: [None, Some(0), Some(30_000_001)][rng.below(3)],
+            item: Some(junk(&mut rng, 6)),
+            count: [None, Some(0), Some(5), Some(i64::MAX)][rng.below(4)],
         };
         let sender = if rng.below(2) == 0 {
             None
@@ -2255,4 +2269,267 @@ fn german_messages_are_really_translated() {
 fn the_tree_builds() {
     let _ = root::<Fake>("veinminer");
     let _ = root::<Fake>("vm");
+}
+
+// ---- hidden `debug` diagnostics ----
+
+fn debug_args() -> Args {
+    Args {
+        players: vec![player()],
+        x: Some(-12),
+        y: Some(-60),
+        z: Some(300),
+        item: s("diamond_pickaxe"),
+        ..a()
+    }
+}
+
+#[test]
+fn coordinates_are_integers_including_negative() {
+    assert_eq!(
+        parse_coords(Some(-12), Some(-60), Some(300)),
+        Ok((-12, -60, 300))
+    );
+    assert_eq!(
+        parse_coords(Some(-30_000_000), Some(2048), Some(30_000_000)),
+        Ok((-30_000_000, 2048, 30_000_000))
+    );
+    for bad in [
+        (None, Some(1), Some(1)),
+        (Some(1), None, Some(1)),
+        (Some(1), Some(1), None),
+        (Some(30_000_001), Some(0), Some(0)),
+        (Some(0), Some(2049), Some(0)),
+        (Some(0), Some(-2049), Some(0)),
+        (Some(0), Some(0), Some(i64::MIN)),
+        (Some(i64::MAX), Some(0), Some(0)),
+    ] {
+        assert_eq!(parse_coords(bad.0, bad.1, bad.2), Err(BadInput), "{bad:?}");
+    }
+}
+
+#[test]
+fn hold_arguments_are_checked() {
+    assert_eq!(
+        parse_hold(Some("Diamond_Pickaxe"), None),
+        Ok(("minecraft:diamond_pickaxe".to_owned(), 1))
+    );
+    assert_eq!(
+        parse_hold(Some("minecraft:stone"), Some(64)),
+        Ok(("minecraft:stone".to_owned(), 64))
+    );
+    for (item, count) in [
+        (None, None),
+        (Some(""), None),
+        (Some("#minecraft:logs"), None),
+        (Some("stone[x=1]"), None),
+        (Some("stone"), Some(0)),
+        (Some("stone"), Some(65)),
+        (Some("stone"), Some(-1)),
+    ] {
+        assert_eq!(parse_hold(item, count), Err(BadInput), "{item:?} {count:?}");
+    }
+}
+
+#[test]
+fn reach_and_refusals() {
+    assert!(within_reach((0.5, 64.0, 0.5), (3, 64, -2), DEBUG_MAX_REACH));
+    assert!(!within_reach((0.0, 0.0, 0.0), (200, 0, 0), DEBUG_MAX_REACH));
+    assert!(within_reach((0.0, 0.0, 0.0), (-128, 0, 0), DEBUG_MAX_REACH));
+    assert_eq!(refuse_reason(true, true, true), None);
+    assert_eq!(
+        refuse_reason(false, false, false),
+        Some("the player is not online")
+    );
+    assert_eq!(
+        refuse_reason(true, false, false),
+        Some("the position is too far from the player")
+    );
+    assert_eq!(
+        refuse_reason(true, true, false),
+        Some("the position is not loaded")
+    );
+}
+
+#[test]
+fn debug_needs_its_node_and_never_calls_without_it() {
+    let f = Fake::new();
+    for action in [
+        Action::DebugBreak,
+        Action::DebugVein,
+        Action::DebugHold,
+        Action::DebugState,
+    ] {
+        assert_eq!(action.node(), "soulshale-veinminer.debug");
+        let r = run_perm(
+            &f,
+            Some(player()),
+            &|n| n != action.node(),
+            action,
+            debug_args(),
+        );
+        assert_eq!(r.code, 0);
+        assert!(r.lines[0].contains("soulshale-veinminer.debug"));
+    }
+    assert!(f.calls().is_empty());
+}
+
+#[test]
+fn debug_is_not_in_help() {
+    assert!(HELP.iter().all(|e| !e.usage.contains("debug")));
+    let f = Fake::new();
+    let r = run_perm(&f, Some(player()), &|_| true, Action::Help, a());
+    assert!(r.lines.iter().all(|l| !l.contains("debug")));
+}
+
+#[test]
+fn debug_requests_reach_the_control_with_the_parsed_arguments() {
+    let f = Fake::new();
+    let allow = |_: &str| true;
+    for action in [
+        Action::DebugBreak,
+        Action::DebugVein,
+        Action::DebugHold,
+        Action::DebugState,
+    ] {
+        let r = run_perm(&f, Some(player()), &allow, action, debug_args());
+        assert_eq!(r.code, 1, "{action:?}");
+    }
+    let calls = f.calls();
+    assert_eq!(calls.len(), 4);
+    assert!(calls[0].contains("Break") && calls[0].contains("pos: (-12, -60, 300)"));
+    assert!(calls[1].contains("Vein"));
+    assert!(calls[2].contains("minecraft:diamond_pickaxe") && calls[2].contains("count: 1"));
+    assert!(calls[3].contains("State"));
+}
+
+#[test]
+fn debug_refuses_an_offline_player_and_bad_input_without_calling() {
+    let f = Fake::new();
+    let allow = |_: &str| true;
+    let offline = Args {
+        players: vec![],
+        player_text: s("<red>nobody"),
+        ..debug_args()
+    };
+    for action in [Action::DebugBreak, Action::DebugState] {
+        let r = run_perm(&f, None, &allow, action, offline.clone());
+        assert_eq!(r.code, 0);
+        assert!(r.lines[0].contains("\\<red>"), "{:?}", r.lines);
+    }
+    let bad_pos = Args {
+        x: Some(i64::MAX),
+        ..debug_args()
+    };
+    assert_eq!(
+        run_perm(&f, None, &allow, Action::DebugVein, bad_pos).code,
+        0
+    );
+    let bad_item = Args {
+        item: s("#tag"),
+        ..debug_args()
+    };
+    assert_eq!(
+        run_perm(&f, None, &allow, Action::DebugHold, bad_item).code,
+        0
+    );
+    assert!(f.calls().is_empty());
+}
+
+#[test]
+fn debug_refusal_from_the_control_is_reported() {
+    let f = Fake::new();
+    f.fail_with("the position is not loaded");
+    let r = run_perm(&f, None, &|_| true, Action::DebugBreak, debug_args());
+    assert_eq!(r.code, 0);
+    assert!(r.lines[0].contains("not loaded"));
+}
+
+#[test]
+fn the_default_control_has_no_diagnostics() {
+    struct Bare;
+    impl Control for Bare {
+        fn reload(&self) -> Result<ReloadReport, Vec<String>> {
+            unreachable!()
+        }
+        fn info(&self) -> Info {
+            unreachable!()
+        }
+        fn toggle_enabled(&self) -> bool {
+            unreachable!()
+        }
+        fn set_player_enabled(&self, _: Uuid, _: bool) {}
+        fn player_enabled(&self, _: Uuid) -> bool {
+            true
+        }
+        fn set_preview(&self, _: Uuid, _: bool) {}
+        fn setting(&self, _: Layer, _: &str) -> Option<String> {
+            None
+        }
+        fn set_setting(&self, _: Layer, _: &str, _: &str) -> Result<String, SettingError> {
+            unreachable!()
+        }
+        fn set_allow_client_groups(&self, _: bool) {}
+        fn set_enchant_max_level(&self, _: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn blocks(&self) -> Vec<String> {
+            vec![]
+        }
+        fn add_block(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn remove_block(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn groups(&self) -> Vec<Group> {
+            vec![]
+        }
+        fn group(&self, _: &str) -> Option<Group> {
+            None
+        }
+        fn create_group(&self, _: &str, _: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_group(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn group_add(&self, _: &str, _: GroupList, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn group_remove(&self, _: &str, _: GroupList, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn group_override(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), SettingError> {
+            Ok(())
+        }
+        fn presets(&self) -> Vec<Preset> {
+            vec![]
+        }
+        fn apply_preset(&self, _: &str) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+        fn enchant_give(&self, _: Uuid, _: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn enchant_remove(&self, _: Uuid) -> Result<(), String> {
+            Ok(())
+        }
+        fn explain(&self, _: &str, _: Option<&str>) -> Option<Resolved> {
+            None
+        }
+        fn suggest_blocks(&self) -> Vec<String> {
+            vec![]
+        }
+        fn suggest_items(&self) -> Vec<String> {
+            vec![]
+        }
+        fn language(&self) -> String {
+            "en".to_owned()
+        }
+    }
+    assert!(
+        Bare.debug(DebugReq::State { player: player() }, None)
+            .is_err()
+    );
 }
