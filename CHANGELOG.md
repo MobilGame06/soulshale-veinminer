@@ -1,21 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [1.0.0] - 2026-12-23
 
-Initial release (version `0.1.0`).
-
-### Fixed
-
-- Turning the mining preview off (per player or in the config) removes the highlights immediately; a respawn clears stale highlights, and a preview switched off by a reload stops its task.
-- A huge `miningSpeedModifier` no longer gives no slowdown when the product with the vein size overflows; it gives the maximum.
-- Delivering merged drops of an item with a hostile count is capped at 1024 stacks per item kind. Merged drops of a job whose next step could not be scheduled are delivered instead of dropped.
-- `players.json` with a UTF-8 BOM is read instead of being moved aside as corrupt.
-- Block, item and tag ids with empty path segments (`minecraft:/`, `a//b`) and `##logs` are refused.
-- `/veinminer help` for a sender that is not a player but has no permissions no longer lists commands it may not use.
-- Bad `debug` coordinates and item arguments no longer report a "1 to 255" range error; `presets <name>` refuses control characters.
-- Concurrent changes could leave an older `settings.json` or `players.json` on disk; the write order now follows the change order.
-- Placeholder names are matched with ASCII case folding only; a rejoining player no longer sees counters from a previous session.
-- Documentation: `delay` range (1 to 200), a broken link, a stale `TASKS.md`; a test keeps docs, README and examples in step with the code.
+Initial release.
 
 ### Added
 

@@ -10,7 +10,7 @@ It needs no other plugin. `soulshale-perms` is optional and only used for permis
 registers `%veinminer_...%` placeholders with the host (see [docs/PLACEHOLDERS.md](docs/PLACEHOLDERS.md)),
 which works with or without `soulshale-placeholders`.
 
-Version `0.1.0` (see the [changelog](CHANGELOG.md)), built against the Soulshale plugin SDK
+Version `1.0.0` (see the [changelog](CHANGELOG.md)), built against the Soulshale plugin SDK
 `0.1.0-beta.35` for Minecraft `26.4.1`, plugin API `1.0`. Live tests ran on Soulshale
 `0.1.0-beta.36`.
 

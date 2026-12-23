@@ -34,7 +34,7 @@ the tab list of `soulshale-simpletablist`.
 | `%veinminer_status%` | `on` | The same as text: `on` or `off` |
 | `%veinminer_groups%` | `3` | Number of groups |
 | `%veinminer_blocks%` | `12` | Entries in the global block list |
-| `%veinminer_version%` | `0.1.0` | Plugin version |
+| `%veinminer_version%` | `1.0.0` | Plugin version |
 | `%veinminer_setting_<key>%` | `64` | The global value of a setting, as `/veinminer settings` shows it |
 
 `<key>` is any of the 15 settings: `mustSneak`, `cooldown`, `delay`, `maxChain`, `needCorrectTool`,
