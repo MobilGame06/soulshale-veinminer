@@ -38,7 +38,7 @@ use soulshale_plugin::{Concurrent, Invocation, Load, Sender};
 
 use crate::control::{Control, DebugReq, GroupList, Layer};
 use crate::lang::{Msg, msg};
-use crate::model::{OVERRIDABLE_KEYS, SETTING_KEYS, SettingError};
+use crate::model::{MAX_ENCHANT_LEVEL, OVERRIDABLE_KEYS, SETTING_KEYS, SettingError};
 
 pub const ROOTS: &[&str] = &["veinminer", "vm"];
 pub const PREFIX: &str = "soulshale-veinminer";
@@ -251,10 +251,13 @@ pub fn normalize_spec(input: &str) -> Result<String, BadInput> {
         && ns
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.'));
-    let path_ok = !path.is_empty()
-        && path.chars().all(|c| {
-            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.' | '/')
-        });
+    // Every `/` separated segment must be non-empty (`a//b`, `/a` and `a/` are not ids).
+    let path_ok = path.split('/').all(|segment| {
+        !segment.is_empty()
+            && segment.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.')
+            })
+    });
     if !ns_ok || !path_ok {
         return Err(BadInput);
     }
@@ -513,7 +516,8 @@ pub const HELP: &[HelpEntry] = &[
     ),
 ];
 
-/// The help entries a sender may use. The console sees every entry that needs no player.
+/// The help entries a sender may use. A sender that is not a player (the console, or an entity an
+/// operator runs commands as) sees the entries that need no player and whose node it holds.
 #[must_use]
 pub fn visible_help<'a>(
     entries: &'a [HelpEntry],
@@ -522,13 +526,7 @@ pub fn visible_help<'a>(
 ) -> Vec<&'a HelpEntry> {
     entries
         .iter()
-        .filter(|e| {
-            if console {
-                !e.player_only
-            } else {
-                allowed(e.node)
-            }
-        })
+        .filter(|e| allowed(e.node) && !(console && e.player_only))
         .collect()
 }
 
@@ -652,7 +650,7 @@ fn debug_cmd<T: Control>(t: &T, req: &Req<'_>, o: &mut Out, action: Action) -> i
             Ok(()) => o.ok(Msg::ListEntry, &["debug: queued, the result follows"]),
             Err(why) => o.why(&why),
         },
-        Err(typed) => o.no(Msg::BadNumber, &[&shorten(&typed, 40)]),
+        Err(typed) => o.no(Msg::InvalidValue, &[&shorten(&typed, 40)]),
     }
 }
 
@@ -1155,7 +1153,9 @@ fn settings_set<T: Control>(t: &T, a: &Args, o: &mut Out, layer: Layer) -> i32 {
 
 fn level_of(level: Option<i64>) -> Result<u32, String> {
     match level {
-        Some(v) if (1..=255).contains(&v) => Ok(u32::try_from(v).unwrap_or(1)),
+        Some(v) if (1..=i64::from(MAX_ENCHANT_LEVEL)).contains(&v) => {
+            Ok(u32::try_from(v).unwrap_or(1))
+        }
         Some(v) => Err(v.to_string()),
         None => Err(String::new()),
     }
@@ -1297,7 +1297,10 @@ fn presets_list<T: Control>(t: &T, o: &mut Out) -> i32 {
 
 fn preset_apply<T: Control>(t: &T, a: &Args, o: &mut Out) -> i32 {
     let typed = a.name.as_deref().unwrap_or("").trim();
-    if typed.is_empty() || typed.chars().count() > MAX_GROUP_NAME {
+    if typed.is_empty()
+        || typed.chars().count() > MAX_GROUP_NAME
+        || typed.chars().any(char::is_control)
+    {
         return o.no(Msg::InvalidValue, &[&shorten(typed, 40)]);
     }
     match t.apply_preset(typed) {

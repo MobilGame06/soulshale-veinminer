@@ -120,7 +120,8 @@ pub fn resolve(params: &str, source: &dyn Source) -> Option<String> {
     if params.is_empty() || params.len() > MAX_PARAMS {
         return None;
     }
-    let name = params.to_lowercase();
+    // ASCII only: a look-alike such as the Kelvin sign must not fold into a plain letter.
+    let name = params.to_ascii_lowercase();
     if let Some(rest) = name.strip_prefix(SETTING_PREFIX) {
         return source.setting(&setting_key(rest)?);
     }

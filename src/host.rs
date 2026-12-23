@@ -123,13 +123,18 @@ pub fn tool_from_parts(
     }
 }
 
-/// Splits `count` items into stacks of at most `max_stack` (at least 1).
+/// Most stacks one item kind is split into by [`split_stacks`] (a hostile count of an item that
+/// stacks to 1 must not allocate billions of entries or spawn that many entities).
+pub const MAX_STACKS: usize = 1024;
+
+/// Splits `count` items into stacks of at most `max_stack` (at least 1), at most [`MAX_STACKS`]
+/// stacks; items beyond that are not paid out.
 #[must_use]
 pub fn split_stacks(count: u32, max_stack: u32) -> Vec<u32> {
     let max_stack = max_stack.max(1);
     let mut left = count;
     let mut out = Vec::new();
-    while left > 0 {
+    while left > 0 && out.len() < MAX_STACKS {
         let take = left.min(max_stack);
         out.push(take);
         left -= take;
@@ -1103,7 +1108,9 @@ mod tests {
             let count = (rng.next() % 5000) as u32;
             let max = (rng.next() % 70) as u32;
             let parts = split_stacks(count, max);
-            assert_eq!(parts.iter().sum::<u32>(), count);
+            if parts.len() < MAX_STACKS {
+                assert_eq!(parts.iter().sum::<u32>(), count);
+            }
             assert!(parts.iter().all(|p| *p >= 1 && *p <= max.max(1)));
         }
     }

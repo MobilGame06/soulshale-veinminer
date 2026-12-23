@@ -57,7 +57,7 @@ pub struct Settings {
     /// Only players with `soulshale-veinminer.use` may vein (false).
     pub permission_restricted: bool,
     pub merge_item_drops: bool,
-    /// Only checks and notifies the version, never downloads (true).
+    /// Reserved: accepted and stored, but has no effect yet (true).
     pub auto_update: bool,
     #[serde(alias = "decreaseDurability")]
     pub durability_decrease: bool,
@@ -543,7 +543,7 @@ pub struct Group {
     pub created: u64,
 }
 
-/// Placeholder text used until the real preview config exists; see [`PreviewConfig`].
+/// Default of `preview.max_blocks`; see [`PreviewConfig`].
 pub const DEFAULT_PREVIEW_MAX_BLOCKS: u32 = 64;
 
 /// The runtime configuration persisted in `settings.json` and `default_groups.json`.

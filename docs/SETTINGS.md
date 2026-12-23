@@ -74,7 +74,7 @@ own cooldown:
 
 ## delay
 
-Default `1` tick. Whole number, `1` or more. Ticks between two passes of one vein. In each pass,
+Default `1` tick. Whole number, `1` to `200`. Ticks between two passes of one vein. In each pass,
 a vein breaks up to `engine.blocks_per_tick` blocks (default 8). So the speed of a vein is
 `blocks_per_tick / delay` blocks per tick, further limited by the global budget and the mspt brake
 ([PERFORMANCE.md](PERFORMANCE.md)). The first automated pass happens about `delay` ticks after the
@@ -248,7 +248,7 @@ plugin sends no telemetry of any kind, whether `on` or `off`. Global only.
 |---|---|---|---|
 | `mustSneak` | `off`/`on`/`inverted` | `off` | normal, client, group |
 | `cooldown` | ticks | `20` | normal, client, group |
-| `delay` | ticks, >= 1 | `1` | normal, client, group |
+| `delay` | ticks, 1..200 | `1` | normal, client, group |
 | `maxChain` | blocks, >= 1 | `100` | normal, client, group |
 | `needCorrectTool` | on/off | `on` | normal, client, group |
 | `searchRadius` | 1..5 | `1` | normal, client, group |

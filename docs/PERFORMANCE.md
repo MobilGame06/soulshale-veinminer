@@ -21,7 +21,7 @@ and a per-player task breaks them over the following ticks within budgets.
 |---|---|---|---|
 | `engine.blocks_per_tick` | 8 | 1 to 64 (hard cap 64) | Most blocks one player's vein breaks in one pass |
 | `engine.global_blocks_per_tick` | 256 | 1 to 4096 | Most blocks all veins together break in one tick |
-| `delay` (setting) | 1 tick | 1 and up | Ticks between two passes of one vein |
+| `delay` (setting) | 1 tick | 1 to 200 | Ticks between two passes of one vein |
 | `maxChain` (setting) | 100 | 1 and up (hard cap 4096) | Extra blocks per vein |
 | `engine.mspt_brake` | 40.0 ms | 1 to 1000 | No pass runs while the server's average tick time is above this |
 | `cooldown` (setting) | 20 ticks | 0 and up | One vein per player at a time anyway; the cooldown spaces them out |

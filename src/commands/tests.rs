@@ -850,7 +850,7 @@ fn help_for_a_sender_without_nodes_says_so() {
 
 #[test]
 fn help_for_the_console_hides_player_only_lines() {
-    let r = help_for(&|_| false, None, "en");
+    let r = help_for(&|_| true, None, "en");
     let player_only = HELP.iter().filter(|e| e.player_only).count();
     assert_eq!(player_only, 2);
     assert_eq!(r.lines.len(), HELP.len() - player_only + 1);

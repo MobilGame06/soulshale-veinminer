@@ -55,6 +55,7 @@ missing or wrong.
 | [docs/CONFIG.md](docs/CONFIG.md) | `config.toml`, `settings.json`, `default_groups.json`, validation and clamping |
 | [docs/PLACEHOLDERS.md](docs/PLACEHOLDERS.md) | The `%veinminer_...%` placeholders, examples, requirements |
 | [docs/PERMISSIONS.md](docs/PERMISSIONS.md) | Every permission node, defaults, `soulshale-perms` examples |
+| [docs/DEBUG.md](docs/DEBUG.md) | The hidden `debug` diagnostics commands |
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Budgets, delay, hard caps, the mspt brake, the lag warning |
 | [docs/RECIPES.md](docs/RECIPES.md) | Complete setups: logs only, ore-only pickaxes, hunger cost, enchant-gated, ... |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Symptom, cause, fix |
@@ -130,7 +131,7 @@ Change with `/veinminer settings <key> <value>`. Full reference: [docs/SETTINGS.
 |---|---|---|---|
 | `mustSneak` | `off` | `off`, `on`, `inverted` | `on`: only while sneaking. `inverted`: only while NOT sneaking. |
 | `cooldown` | `20` | `0` and up (ticks) | Ticks a player must wait after a vein started before the next one. `0` disables. |
-| `delay` | `1` | `1` and up (ticks) | Ticks between two automated passes of one vein. |
+| `delay` | `1` | `1` to `200` (ticks) | Ticks between two automated passes of one vein. |
 | `maxChain` | `100` | `1` to `4096` effective | Most blocks broken in addition to the one you broke yourself. |
 | `needCorrectTool` | `on` | `on`, `off` | For blocks that need a tool to drop, the held tool must really drop them, tier included (a wooden pickaxe does nothing on diamond ore). Checked per block of the vein. |
 | `searchRadius` | `1` | `1` to `5` | How far apart (in each direction, diagonals included) two blocks may be and still count as connected. |

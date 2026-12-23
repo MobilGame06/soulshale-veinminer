@@ -59,7 +59,7 @@ Nothing to do. Optionally keep the staff commands for the staff group:
 `vip` has both. This setup cannot keep the commands for the default group while removing
 veinmining, because both hang on the same node. An alternative that keeps the commands for everyone:
 leave `permissionRestricted` off and gate veinmining by the enchant marker instead
-([RECIPES.md](RECIPES.md#enchant-gated-veinmining)).
+([RECIPES.md](RECIPES.md#8-enchant-gated-veinmining)).
 
 ### Restricted only for one block family
 

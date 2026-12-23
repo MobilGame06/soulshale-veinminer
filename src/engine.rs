@@ -155,11 +155,15 @@ const COOLDOWN_PRUNE_AT: usize = 512;
 
 /// `miningSpeedModifier` as pure data: the extra mining ticks a vein of `vein_size` blocks costs
 /// (`size * modifier`, rounded, clamped to `0..=`[`MAX_EXTRA_MINING_TICKS`]; NaN, infinite or
-/// negative modifiers give 0). The SDK wiring (attribute modifier on `BlockDamage`) lives elsewhere.
+/// negative modifiers give 0; a finite modifier whose product overflows gives the maximum). The SDK wiring (attribute modifier on `BlockDamage`) lives elsewhere.
 #[must_use]
 pub fn mining_speed_extra_ticks(vein_size: u32, modifier: f64) -> u32 {
+    if !modifier.is_finite() {
+        return 0;
+    }
     let raw = f64::from(vein_size) * modifier;
-    if !raw.is_finite() || raw <= 0.0 {
+    // A finite modifier whose product overflowed to +inf is the largest slowdown, not none.
+    if raw <= 0.0 {
         return 0;
     }
     // Truncation is fine: the value is clamped into `u32` range first.

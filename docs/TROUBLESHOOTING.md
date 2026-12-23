@@ -239,7 +239,7 @@ Fix: use `/veinminer settings autoUpdate ...` (it does nothing anyway).
 
 ### 34. `Bad value for delay: must be at least 1`
 
-Cause: `delay` and `maxChain` start at 1; `searchRadius` is 1 to 5.
+Cause: `delay` and `maxChain` start at 1 (`delay` ends at 200); `searchRadius` is 1 to 5.
 Fix: use a legal value ([SETTINGS.md](SETTINGS.md#quick-reference)).
 
 ### 35. I cannot remove a client override

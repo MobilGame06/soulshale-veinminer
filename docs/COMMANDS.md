@@ -173,8 +173,8 @@ There is **no command to remove a client override**. Edit `clientOverrides` in `
 Errors: "Unknown setting <key>.", "The setting autoUpdate cannot be overridden." (client layer),
 "Bad value for <key>: <reason>" with the reasons `expected on, off or inverted`, `expected on or
 off`, `expected a whole number`, `must not be negative`, `number too large`, `must be at least 1`
-(`delay`, `maxChain`), `must be between 1 and 5` (`searchRadius`), `expected a number`, `must be a
-finite number`, `too large (at most 1000000)`. A rejected value changes nothing.
+(`delay`, `maxChain`), `must be at most 200` (`delay`), `must be between 1 and 5` (`searchRadius`),
+`expected a number`, `must be a finite number`, `too large (at most 1000000)`. A rejected value changes nothing.
 
 ## Enchant marker
 

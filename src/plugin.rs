@@ -409,6 +409,10 @@ pub fn normalize_spec(
         return Err("that is not a valid id".to_owned());
     }
     let tag = spec.starts_with('#');
+    if tag && spec[1..].starts_with('#') {
+        // `normalize_id` strips every leading `#`: `##logs` must not pass as `#logs`.
+        return Err("that is not a valid id".to_owned());
+    }
     let id = normalize_id(spec);
     if !valid_resource_id(&id) {
         return Err(format!("`{id}` is not a valid id"));
@@ -529,12 +533,20 @@ impl Veinminer {
     // Persistence
     // -----------------------------------------------------------------------------------------
 
-    /// Persists `snapshot` (sequence numbered, on a background thread when possible).
-    fn persist(&self, snapshot: Config) {
+    /// The next write sequence number of `settings.json` / `default_groups.json`. Call it while
+    /// the config lock that produced the snapshot is still held: the numbers then follow the
+    /// order of the changes, so a slower older write can never overwrite a newer one.
+    fn next_seq(&self) -> u64 {
+        self.side.issued.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Persists `snapshot` (sequence number `seq` from [`Veinminer::next_seq`], on a background
+    /// thread when possible). Without a data folder the number is settled at once.
+    fn persist(&self, seq: u64, snapshot: Config) {
         let Some(dir) = self.side.data_dir.clone() else {
+            self.side.settled.fetch_add(1, Ordering::SeqCst);
             return;
         };
-        let seq = self.side.issued.fetch_add(1, Ordering::SeqCst) + 1;
         let side = Arc::clone(&self.side);
         let job: Box<dyn FnOnce() + Send> = Box::new(move || {
             side.write_snapshot(&dir, seq, &snapshot);
@@ -560,7 +572,7 @@ impl Veinminer {
     /// Sets one switch of `player`; an entry that is back at the defaults is removed. A new
     /// non-default entry is only kept while the table has room ([`store::MAX_PLAYER_ENTRIES`]).
     fn update_toggle(&self, player: PlayerId, change: impl FnOnce(&mut store::Toggles)) {
-        let snapshot = {
+        let (seq, snapshot) = {
             let mut map = lock(&self.side.toggles);
             let known = map.contains_key(&player);
             let mut t = map.get(&player).copied().unwrap_or_default();
@@ -572,17 +584,18 @@ impl Veinminer {
             } else {
                 return;
             }
-            map.clone()
+            // The number is taken under the lock, so it follows the order of the changes.
+            let seq = self.side.players_issued.fetch_add(1, Ordering::SeqCst) + 1;
+            (seq, map.clone())
         };
-        self.persist_players(snapshot);
+        self.persist_players(seq, snapshot);
     }
 
-    /// Writes `players.json` (sequence numbered, on a background thread when possible).
-    fn persist_players(&self, snapshot: HashMap<PlayerId, store::Toggles>) {
+    /// Writes `players.json` (sequence number `seq`, on a background thread when possible).
+    fn persist_players(&self, seq: u64, snapshot: HashMap<PlayerId, store::Toggles>) {
         let Some(dir) = self.side.data_dir.clone() else {
             return;
         };
-        let seq = self.side.players_issued.fetch_add(1, Ordering::SeqCst) + 1;
         let side = Arc::clone(&self.side);
         let job: Box<dyn FnOnce() + Send> = Box::new(move || {
             let mut done = lock(&side.players_done);
@@ -617,12 +630,12 @@ impl Veinminer {
     /// Applies `f` to the config under the write lock; when it succeeds the new state is
     /// persisted. The lock is released before the I/O.
     fn mutate<T, E>(&self, f: impl FnOnce(&mut Config) -> Result<T, E>) -> Result<T, E> {
-        let (out, snapshot) = {
+        let (out, seq, snapshot) = {
             let mut cfg = write(&self.config);
             let out = f(&mut cfg)?;
-            (out, cfg.clone())
+            (out, self.next_seq(), cfg.clone())
         };
-        self.persist(snapshot);
+        self.persist(seq, snapshot);
         Ok(out)
     }
 
@@ -772,9 +785,8 @@ pub fn plugin_config_or_default(text: Result<String, String>) -> (PluginConfig, 
     match text {
         Err(why) => fallback(vec![why]),
         Ok(t) => match PluginConfig::parse_checked(&t) {
-            Ok((mut cfg, mut notes)) => {
+            Ok((cfg, mut notes)) => {
                 notes.extend(cfg.validate());
-                let _ = &mut cfg;
                 (cfg, dedup(notes))
             }
             Err(e) => fallback(vec![format!("config.toml: {e}")]),
@@ -833,10 +845,11 @@ impl Control for Veinminer {
         let now = {
             let mut cfg = write(&self.config);
             cfg.enabled = !cfg.enabled;
+            let seq = self.next_seq();
             let snapshot = cfg.clone();
             drop(cfg);
             let on = snapshot.enabled;
-            self.persist(snapshot);
+            self.persist(seq, snapshot);
             on
         };
         if !now {

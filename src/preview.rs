@@ -100,8 +100,9 @@ impl Preview {
 
     /// Rate-limited [`update`](Self::update): returns `None` (and changes nothing) when less than
     /// `config.interval_ticks` ticks have passed since the last update of `player` and the
-    /// preview is not being cleared. An empty `vein` while something is shown always goes
-    /// through, so highlights never linger.
+    /// preview is not being cleared. Clearing (an empty `vein`, the preview switched off for the
+    /// player or in the config) while something is shown always goes through, so highlights
+    /// never linger.
     pub fn update_at(
         &mut self,
         config: &PreviewConfig,
@@ -109,7 +110,8 @@ impl Preview {
         now: u64,
         vein: &[Pos],
     ) -> Option<PreviewDiff> {
-        let clearing = vein.is_empty() && self.shown.contains_key(&player);
+        let wanted = config.enabled && self.is_enabled(player) && !vein.is_empty();
+        let clearing = !wanted && self.shown.contains_key(&player);
         let due = self
             .last_update
             .get(&player)

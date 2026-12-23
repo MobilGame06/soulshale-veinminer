@@ -142,6 +142,18 @@ soulshale_plugin::export_plugin!(concurrent Veinminer);
 mod review_tests;
 
 #[cfg(test)]
+mod edge_a_tests;
+
+#[cfg(test)]
+mod edge_b_tests;
+
+#[cfg(test)]
+mod edge_c_tests;
+
+#[cfg(test)]
+mod edge_d_tests;
+
+#[cfg(test)]
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;

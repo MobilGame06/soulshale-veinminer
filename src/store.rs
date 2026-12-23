@@ -271,13 +271,14 @@ pub fn load_players(dir: &Path) -> (std::collections::HashMap<u128, Toggles>, Ve
             return (out, notes);
         }
     };
-    let file: PlayersFile = match serde_json::from_str(&text) {
-        Ok(f) => f,
-        Err(e) => {
-            notes.push(quarantine(dir, PLAYERS_FILE, &e.to_string()));
-            return (out, notes);
-        }
-    };
+    let file: PlayersFile =
+        match serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)) {
+            Ok(f) => f,
+            Err(e) => {
+                notes.push(quarantine(dir, PLAYERS_FILE, &e.to_string()));
+                return (out, notes);
+            }
+        };
     let mut skipped = 0usize;
     for (key, entry) in file.players {
         let Some(id) = parse_uuid(&key) else {

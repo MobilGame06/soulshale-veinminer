@@ -657,8 +657,16 @@ fn reschedule(run: Run) {
         Ok(())
     });
     if ok.is_err() {
-        // The task could not be queued: forget the job so the player can start another.
+        // The task could not be queued: forget the job so the player can start another. What a
+        // started job already collected is not thrown away with it.
+        let info = lock(&vm.side.jobs).get(&id).cloned();
         vm.side.drop_job(id);
+        if let Some(info) = info
+            && let Some(bag) = info.handle.take_bag(id)
+            && !bag.is_empty()
+        {
+            retry_delivery(uuid, info.source, bag);
+        }
     }
 }
 
@@ -945,6 +953,11 @@ fn on_fresh_start(vm: &Veinminer, ctx: &Ctx<'_>, player: Uuid) {
     vm.side.request_cancel(id, true);
     vm.side.damage_cache.forget(id);
     vm.side.preview_cache.forget(id);
+    // Highlights shown before a death must not stay in the diff base of the next preview.
+    if let Some(task) = lock(&vm.side.preview_tasks).remove(&id) {
+        let _ = task.cancel();
+    }
+    clear_preview(vm, ctx, player, None);
 }
 
 /// Stops the vein of the player and the preview (world change, game mode change). The drops the
@@ -1065,6 +1078,14 @@ fn preview_pass(vm: &Veinminer, ctx: &Ctx<'_>, player: Uuid) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .preview
         .clone();
+    if !config.enabled {
+        // A reload switched the preview off while this task was running: stop and restore.
+        if let Some(task) = lock(&vm.side.preview_tasks).remove(&id) {
+            let _ = task.cancel();
+        }
+        clear_preview(vm, ctx, player, None);
+        return;
+    }
     let Ok(info) = Player::new(player).info() else {
         return;
     };
@@ -1214,7 +1235,7 @@ fn on_block_damage(vm: &Veinminer, ctx: &Ctx<'_>, world: WorldHandle, player: Uu
 /// When the host refuses a subscription.
 pub fn register(
     load: &mut Load<Veinminer, Concurrent>,
-    vm: &Veinminer,
+    _vm: &Veinminer,
     registry: &SdkRegistry,
 ) -> Result<()> {
     // MONITOR + `ignore_cancelled`: handlers of protection plugins (up to HIGHEST) ran before
@@ -1255,6 +1276,9 @@ pub fn register(
             Ok(())
         })?;
     load.on::<event::PlayerJoin>().handle(|this, ctx, e| {
+        // A job that was still stepping when the player quit may have recreated a counter
+        // record after the quit cleanup: a new session starts at zero.
+        this.side.stats.forget(e.player().to_u128());
         on_fresh_start(this, ctx, e.player());
         Ok(())
     })?;
@@ -1307,7 +1331,6 @@ pub fn register(
             }
             Ok(())
         })?;
-    let _ = vm;
     Ok(())
 }
 
