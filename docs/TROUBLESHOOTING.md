@@ -320,6 +320,6 @@ Fix: have the player hold the tool in the main hand; the target sees "Done." on 
 
 Cause: wrong API version or Soulshale build; a missing `.soul` file.
 Fix: check the server log at startup for the plugin id `soulshale-veinminer`; this version needs
-plugin API `1.0` and Soulshale for Minecraft `26.4.1` (built against SDK `0.1.0-beta.37`, tested
-live on `0.1.0-beta.37`). A server older than beta.37 refuses the plugin at startup with `load
+plugin API `1.0` and Soulshale for Minecraft `26.4.1` (built against SDK `0.1.0-beta.38`, tested
+live on `0.1.0-beta.37` and `0.1.0-beta.38`). A server older than beta.38 refuses the plugin at startup with `load
 failed (status 2)`; update the server.

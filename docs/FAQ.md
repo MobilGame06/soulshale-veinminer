@@ -89,6 +89,6 @@ deleted. On `/veinminer reload` a broken file changes nothing: the live config s
 stays in place, and the reply says why. Fix the file and reload.
 
 **Which versions are supported?**
-Built against the Soulshale plugin SDK `0.1.0-beta.37` for Minecraft `26.4.1`, plugin API `1.0`;
-it needs beta.37 or newer (plugins built on the beta.37 SDK do not load on older servers). Tested
-live on Soulshale `0.1.0-beta.36` (version 1.0.0) and `0.1.0-beta.37` (version 1.0.1).
+Built against the Soulshale plugin SDK `0.1.0-beta.38` for Minecraft `26.4.1`, plugin API `1.0`;
+it needs beta.38 or newer (plugins built on the beta.38 SDK do not load on older servers). Tested
+live on Soulshale `0.1.0-beta.36` (version 1.0.0), `0.1.0-beta.37` and `0.1.0-beta.38` (version 1.0.1; beta.38 load check only).
