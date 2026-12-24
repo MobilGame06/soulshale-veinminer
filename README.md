@@ -10,9 +10,12 @@ It needs no other plugin. `soulshale-perms` is optional and only used for permis
 registers `%veinminer_...%` placeholders with the host (see [docs/PLACEHOLDERS.md](docs/PLACEHOLDERS.md)),
 which works with or without `soulshale-placeholders`.
 
-Version `1.0.0` (see the [changelog](CHANGELOG.md)), built against the Soulshale plugin SDK
-`0.1.0-beta.35` for Minecraft `26.4.1`, plugin API `1.0`. Live tests ran on Soulshale
-`0.1.0-beta.36`.
+Version `1.0.1` (see the [changelog](CHANGELOG.md)), built against the Soulshale plugin SDK
+`0.1.0-beta.38` for Minecraft `26.4.1`, plugin API `1.0`. It needs Soulshale beta.38 or newer:
+plugins built on the beta.38 SDK do not load on older servers. Live tests ran on Soulshale
+`0.1.0-beta.36` (version 1.0.0), `0.1.0-beta.37` and `0.1.0-beta.38` (version 1.0.1; beta.38 load and `veinminer info` only).
+
+The plugin list entry (name, description, category and the icon in `assets/icon.png`) is described by `soulshale-plugin.toml`.
 
 This is an independent project. It is not affiliated with or endorsed by the authors of the
 Veinminer mod. The feature set of the mod was used as the guide for what to build.
@@ -21,7 +24,8 @@ Veinminer mod. The feature set of the mod was used as the guide for what to buil
 
 The pure logic (settings, rules, vein search, engine, commands, stores) is covered by unit tests
 with fake hosts. The server integration was then tested on a live server (Soulshale
-`0.1.0-beta.36`) with fake players and the hidden debug commands.
+`0.1.0-beta.36`, repeated on `0.1.0-beta.37` for version 1.0.1) with fake players and the hidden
+debug commands.
 
 **Verified live:**
 

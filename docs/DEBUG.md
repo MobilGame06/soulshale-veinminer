@@ -9,3 +9,9 @@ line (blocks, merged drops, ticks, tool damage and exhaustion before and after) 
 log when the job ends; `vein <player> <x> <y> <z>` is a dry run (vein size, effective settings,
 first 5 positions); `hold <player> <item> [count]` puts the item in the main hand; `state <player>`
 prints toggles, cooldown, job, guard flag and held tool.
+
+The first `debug break` after a server start logs a host warning once: `Plugin soulshale-veinminer was
+called again while in a call (an event handler); the call is dropped (logged once)`. It is expected.
+The command runs on the player's own task and breaks the first block through the SDK; the host then
+raises `BlockBreak` inside that call and drops the plugin's nested handler call, which is why the
+command starts the vein job itself. The warning is harmless and cannot be avoided from the plugin.

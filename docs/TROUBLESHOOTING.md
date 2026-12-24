@@ -15,8 +15,11 @@ reason names in those debug lines are `ServerOff`, `PlayerOff`, `GameMode`, `Sne
 `Marker`, `Cooldown`, `Running`, `WrongTool` and `Dead`. Other debug lines are `no group matches
 this block and tool` and `the vein is only the source block`.
 
-Verified live (fake players, Soulshale `0.1.0-beta.36`): the vein itself, tool damage, vanilla
-exhaustion, `maxChain`, `mustSneak`, creative mode, the tier check and merged drops. **Not yet
+Verified live (fake players, Soulshale `0.1.0-beta.36` and, for version 1.0.1, `0.1.0-beta.37`): the
+vein itself, tool damage, vanilla exhaustion, `maxChain`, `mustSneak`, creative mode, the tier
+check and merged drops. On beta.37 a `veinminer debug break` of a 27-block coal vein with merged
+drops on (`maxChain 10`, survival) gave 10 blocks, 10 merged items, 11 experience and 11 tool damage;
+in creative mode a 26-block vein broke with no tool damage. **Not yet
 verified live:** real client digging (the `BlockBreak` event registration), preview drawing, the
 mining speed modifier, the marker lore on items and tab completion in the real client; entries
 about them say what to look at.
@@ -317,5 +320,6 @@ Fix: have the player hold the tool in the main hand; the target sees "Done." on 
 
 Cause: wrong API version or Soulshale build; a missing `.soul` file.
 Fix: check the server log at startup for the plugin id `soulshale-veinminer`; this version needs
-plugin API `1.0` and Soulshale for Minecraft `26.4.1` (built against SDK `0.1.0-beta.35`, tested
-live on `0.1.0-beta.36`).
+plugin API `1.0` and Soulshale for Minecraft `26.4.1` (built against SDK `0.1.0-beta.38`, tested
+live on `0.1.0-beta.37` and `0.1.0-beta.38`). A server older than beta.38 refuses the plugin at startup with `load
+failed (status 2)`; update the server.
